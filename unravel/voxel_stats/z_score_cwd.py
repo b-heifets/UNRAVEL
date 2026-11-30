@@ -44,7 +44,7 @@ def parse_args():
     reqs.add_argument('-mas', '--masks', help='Path(s) or pattern(s) to mask .nii.gz files to restrict analysis. Default: None', nargs='*', required=True, action=SM)
 
     opts = parser.add_argument_group('Optional arguments')
-    opts.add_argument('-i', '--input', help='Path to the image or images to z-score. Default: "*.nii.gz"', default='*.nii.gz', action=SM)
+    opts.add_argument('-i', '--input', help='Path to the image or images to z-score. Default: "*.nii.gz"', default='*.nii.gz', nargs='*', action=SM)
     opts.add_argument('-s', '--suffix', help='Output suffix. Default: z (.nii.gz replaced w/ _z.nii.gz)', default='z', action=SM)
 
     general = parser.add_argument_group('General arguments')
