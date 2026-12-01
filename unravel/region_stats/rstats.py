@@ -10,7 +10,7 @@ Supported metrics:
     - label_volumes
     - label_densities
     - mean
-    - mean_in_seg
+    - mean_in_seg (also calculates mean unless --seg-only is used)
 
 Prereqs: 
     - ``reg_prep``, ``reg``, and optionally ``seg_ilastik``
@@ -26,7 +26,8 @@ Outputs:
     - CSV files in ./sample??/<output_dir>/ (default: regional_stats)
     - CSV naming: <condition>_sample??__<tag1>__<tag2>__regional_<metric>.csv
     - Tags default to the intensity and/or segmentation image basenames (without image extensions). Atlas-only volumes have no automatic tag.
-    - Use -tag to supply custom tags; each automatic tag is limited to 32 characters.
+    - Use -tag to supply custom tags; each automatic tag is limited to 32 characters. Custom tags apply to both mean outputs in a combined run.
+    - mean_in_seg also calculates mean unless --seg-only is supplied. Existing outputs are skipped independently.
     - For mean-based metrics, CSVs include both a support column (voxel count in region or regional segmentation) and the mean intensity column (e.g., mean intensity in the region or mean intensity in the segmentation mask within the region)
 
 Note: 
@@ -46,8 +47,8 @@ Usage if the native atlas is not available; it is not saved (faster):
 ---------------------------------------------------------------------
     rstats -s rel_path/segmentation_image.nii.gz -m path/atlas_split.nii.gz -c Saline --dirs sample14 sample36 [-2p] [-t cell_densities] [-md parameters/metadata.txt] [-cc 6] [-ro reg_outputs] [-fri autofl_50um_masked_fixed_reg_input.nii.gz] [-r 50] [-csv CCFv3-2020__regionID_side_IDpath_region_abbr.csv] [-mi] [-d list of paths] [-p sample??] [-v]
 
-Usage for mean intensity only within segmented voxels in each region:
----------------------------------------------------------------------
+Usage for regional mean intensity and mean intensity within segmented voxels:
+-----------------------------------------------------------------------------
     rstats -t mean_in_seg -s iba1_seg/iba1_seg_1.nii.gz -i iba1_rb20 -m path/atlas_split.nii.gz -c Saline -d <Path to dir with Saline samples>
 """
 
@@ -79,11 +80,13 @@ def parse_args():
     key_opts.add_argument('-s', '--seg_img_path', help='rel_path/segmentation_image.nii.gz (can be glob pattern) for counts, label volumes/densities, or mean in the segmentation mask', action=SM)
     key_opts.add_argument('-a', '--atlas_path', help='rel_path/native_atlas_split.nii.gz (use this -a if this exists from ``warp_to_native``, otherwise use -m ; "split" == left label IDs increased by 20,000)', default=None, action=SM)
     key_opts.add_argument('-m', '--moving_img', help='path/atlas_image.nii.gz to warp from atlas space', default=None, action=SM)
-    key_opts.add_argument('-t', '--type', help='Type of measurement (counts, region_volumes, cell_densities \[default], label_volumes, label_densities, mean, or mean_in_seg)', default='cell_densities', choices=['counts', 'region_volumes', 'cell_densities', 'label_volumes', 'label_densities', 'mean', 'mean_in_seg'], action=SM)
+    key_opts.add_argument('-t', '--type', help='Type of measurement (counts, region_volumes, cell_densities [default], label_volumes, label_densities, mean, or mean_in_seg)', default='cell_densities', choices=['counts', 'region_volumes', 'cell_densities', 'label_volumes', 'label_densities', 'mean', 'mean_in_seg'], action=SM)
     key_opts.add_argument('-2p', '--stpt', help='For serial-2 photon data, use this flag to interleave blank slices (prevents cells from fusing across slices during counting). Only use with -t <counts or cell_densities>.', action='store_true', default=False)
 
     opts = parser.add_argument_group('Optional arguments')
-    opts.add_argument('-tag', '--tag', nargs='*', default=None, help='Output filename tags. Default: automatically derived from input image names. Specify multiple tags separated by spaces.', action=SM)
+    opts.add_argument('-bs', '--block_size', type=int, default=DEFAULT_BLOCK_SIZE, help='Voxels per block for mean calculations. Default: 1000000. Use 0 to process full arrays (high RAM usage).', action=SM)
+    opts.add_argument('--seg-only', action='store_true', help='With mean_in_seg, calculate only the segmented mean rather than both means.')
+    opts.add_argument('-tag', '--tag', nargs='*', default=None, help='Output filename tags. Default: automatically derived from input image names. Specify multiple tags separated by spaces. Custom tags are used for both outputs when calculating both means.', action=SM)
     opts.add_argument('-o', '--output_dir', help='Output subdirectory within each sample directory. Default: regional_stats', default='regional_stats', action=SM)
     opts.add_argument('-md', '--metadata', help='path/metadata.txt. Default: parameters/metadata.txt', default="parameters/metadata.txt", action=SM)
     opts.add_argument('-cc', '--connect', help='Connected component connectivity (6, 18, or 26). Default: 6', type=int, default=6, action=SM)
@@ -109,6 +112,7 @@ def parse_args():
 # TODO: Using the sample_key.csv would be better for batch processing than using -c for the condition. Then `agg` and `prepend` can be used.
 # TODO: Check other parameters of cc3d.connected_components to see if processing can be sped up (e.g., binary_image=True; may need to update cc3d first)
 
+DEFAULT_BLOCK_SIZE = 1_000_000
 MAX_AUTO_TAG_LENGTH = 32
 IMAGE_SUFFIXES = ('.ome.tiff', '.ome.tif', '.ome.zarr', '.nii.gz', '.tiff', '.tif', '.nii', '.czi', '.zarr', '.hdf5', '.h5')
 SEG_TYPES = {'counts', 'cell_densities', 'label_volumes', 'label_densities', 'mean_in_seg'}
@@ -382,47 +386,67 @@ def interleave_blank_slices(img):
     img_interleaved[:, :, ::2] = img  # ::2 means every second slice
     return img_interleaved
 
-def calculate_regional_means(sample_path, intensity_img, atlas_img, condition, region_info_df, mean_type='mean', seg_img=None, output_dir_name='regional_stats', tags=()):
-    """Calculate region-wise mean intensity for each region or in segmentation mask within each region based on atlas region intensities.
+def accumulate_regional_means(intensity_img, atlas_img, seg_img=None,
+                              mean_types=('mean',), block_size=DEFAULT_BLOCK_SIZE):
+    """Return {metric: (voxel counts, intensity sums)} without writing CSVs.
 
-    Parameters:
-    -----------
-        - sample_path (Path): Path to the sample directory.
-        - intensity_img (ndarray): 3D image used for intensity measurements.
-        - atlas_img (ndarray): 3D atlas image in native space.
-        - condition (str): Group name.
-        - region_info_df (DataFrame): Region metadata.
-        - mean_type (str): 'mean' or 'mean_in_seg'
-        - seg_img (ndarray or None): Segmentation mask required for mean_in_seg
-        - tags (tuple): Input identifiers included in output filenames.
-    - output_dir_name (str): Name of the subdirectory within each sample directory to save the output CSV (default: 'regional_stats').
-
-    Returns:
-    --------
-        - regional_means_df (DataFrame) with columns: Region_ID, Side, ID_path, Region, Abbr, <condition>_<sample_name>, <condition>_<sample_name>_support
-        - Saves the regional means as a CSV file in the specified subdirectory within each sample directory. The CSV includes both the mean intensity values and the support (voxel counts) for each region.
+    block_size=0 uses full arrays; positive values bound the temporary arrays.
+    All operands are traversed in a common logical order, independent of strides.
     """
-
+    mean_types = tuple(dict.fromkeys(mean_types))
+    if not mean_types or set(mean_types) - MEAN_TYPES:
+        raise ValueError(f"Invalid mean types: {mean_types}")
+    if block_size < 0:
+        raise ValueError("block_size must be nonnegative")
     if intensity_img.shape != atlas_img.shape:
-        raise ValueError(f"    [red1]Intensity image and atlas have different shapes: {intensity_img.shape} != {atlas_img.shape}")
+        raise ValueError(f"Intensity image and atlas have different shapes: {intensity_img.shape} != {atlas_img.shape}")
+    need_seg = 'mean_in_seg' in mean_types
+    if need_seg and (seg_img is None or seg_img.shape != atlas_img.shape):
+        raise ValueError("Segmentation is required and must match the atlas shape for mean_in_seg")
+    # Preserve the legacy conversion to integer atlas labels (some loaders return floats).
+    max_region_id = int(atlas_img.max()) if atlas_img.size else 0
+    n = max(1, max_region_id + 1)
+    totals = {metric: (np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.float64))
+              for metric in mean_types}
+    def add(metric, labels, values):
+        labels = labels.astype(np.int64, copy=False)
+        values = values.astype(np.float64, copy=False)
+        counts, sums = totals[metric]
+        counts += np.bincount(labels, minlength=n)
+        sums += np.bincount(labels, weights=values, minlength=n)
 
-    if mean_type == 'mean_in_seg':
-        if seg_img is None:
-            raise ValueError("seg_img is required for mean_in_seg")
-        if seg_img.shape != atlas_img.shape:
-            raise ValueError(f"    [red1]Segmentation image and atlas have different shapes: {seg_img.shape} != {atlas_img.shape}")
+    def process(blocks):
+        labels, values = blocks[:2]
+        if 'mean' in totals:
+            labels = labels.astype(np.int64, copy=False)
+            values = values.astype(np.float64, copy=False)
+            add('mean', labels, values)
+        if need_seg:
+            mask = blocks[2] > 0
+            if mask.any():
+                add('mean_in_seg', labels[mask], values[mask])
 
-    atlas_flat = atlas_img.ravel().astype(np.int64)
-    intensity_flat = intensity_img.ravel().astype(np.float64)
+    operands = [atlas_img, intensity_img] + ([seg_img] if need_seg else [])
+    if block_size == 0:
+        process([operand.ravel(order='C') for operand in operands])
+    else:
+        with np.nditer(operands, flags=['external_loop', 'buffered', 'zerosize_ok'],
+                       op_flags=[['readonly']] * len(operands), order='C',
+                       buffersize=block_size) as iterator:
+            for blocks in iterator:
+                process(blocks)
+    return totals
 
-    if mean_type == 'mean_in_seg':
-        seg_mask = seg_img.ravel() > 0
-        atlas_flat = atlas_flat[seg_mask]
-        intensity_flat = intensity_flat[seg_mask]
 
-    max_region_id = int(atlas_flat.max()) if atlas_flat.size else 0
-    voxel_counts = np.bincount(atlas_flat, minlength=max_region_id + 1)
-    intensity_sums = np.bincount(atlas_flat, weights=intensity_flat, minlength=max_region_id + 1)
+def calculate_regional_means(sample_path, intensity_img, atlas_img, condition,
+                             region_info_df, mean_type='mean', seg_img=None,
+                             output_dir_name='regional_stats', tags=(),
+                             block_size=DEFAULT_BLOCK_SIZE, precomputed=None):
+    """Write one regional mean CSV, optionally using shared precomputed totals."""
+    if precomputed is None:
+        precomputed = accumulate_regional_means(intensity_img, atlas_img, seg_img,
+                                               (mean_type,), block_size)[mean_type]
+    voxel_counts, intensity_sums = precomputed
 
     sample_name = sample_path.name
     value_col = f'{condition}_{sample_name}'
@@ -444,7 +468,9 @@ def calculate_regional_means(sample_path, intensity_img, atlas_img, condition, r
 
     output_filename = make_output_filename(sample_path, condition, f"regional_{mean_type}", tags)
     output_path = sample_path / output_dir_name / output_filename
-    regional_means_df.to_csv(output_path, index=False)
+    temporary_path = output_path.with_name(output_path.name + ".tmp")
+    regional_means_df.to_csv(temporary_path, index=False)
+    temporary_path.replace(output_path)
 
     print(f"    Saving regional {mean_type} to {output_path}\n")
     return regional_means_df
@@ -464,6 +490,13 @@ def main():
     if args.type in MEAN_TYPES and args.stpt:
         raise ValueError("--stpt is not compatible with mean or mean_in_seg.")
 
+    if args.block_size < 0:
+        raise ValueError("--block_size must be nonnegative")
+    if args.seg_only and args.type != 'mean_in_seg':
+        raise ValueError("--seg-only requires -t mean_in_seg")
+    if args.type in MEAN_TYPES and args.block_size == 0:
+        print("[yellow]Warning: full-array mean calculations can require substantial RAM.[/yellow]")
+
     custom_tags = validate_tags(args.tag) if args.tag is not None else None
     sample_paths = get_samples(args.dirs, args.pattern, args.verbose)
 
@@ -482,17 +515,35 @@ def main():
                 for path, channel in ((intensity_img_path, args.channel), (seg_img_path, None))
                 if path is not None
             )
-        jobs.append((sample_path, seg_img_path, intensity_img_path, tags))
+        mean_tags = {}
+        if args.type in MEAN_TYPES:
+            mean_tags[args.type] = tags
+            if args.type == 'mean_in_seg' and not args.seg_only:
+                mean_tags['mean'] = custom_tags if custom_tags is not None else (automatic_tag(intensity_img_path, args.channel),)
+        jobs.append((sample_path, seg_img_path, intensity_img_path, tags, mean_tags))
 
     progress, task_id = initialize_progress_bar(len(jobs), "Processing samples...")
     with Live(progress):
-        for sample_path, seg_img_path, intensity_img_path, tags in jobs:
+        for sample_path, seg_img_path, intensity_img_path, tags, mean_tags in jobs:
             # Use exactly the same filename as the corresponding CSV writer.
             metric = {'counts': 'cell_counts', 'region_volumes': 'volumes'}.get(args.type, args.type)
             output_dir = sample_path / args.output_dir
             output = output_dir / make_output_filename(sample_path, args.condition, f"regional_{metric}", tags)
-            if output.exists():
-                print(f"\n    {output.name} already exists for {sample_path.name}. Skipping.\n")
+            if mean_tags:
+                pending_means = {}
+                for mean_type, metric_tags in mean_tags.items():
+                    mean_output = output_dir / make_output_filename(sample_path, args.condition, f"regional_{mean_type}", metric_tags)
+                    if mean_output.exists():
+                        print(f"    {mean_output.name} already exists. Skipping.")
+                    else:
+                        pending_means[mean_type] = metric_tags
+                skip = not pending_means
+            else:
+                pending_means = {}
+                skip = output.exists()
+            if skip:
+                if not mean_tags:
+                    print(f"\n    {output.name} already exists for {sample_path.name}. Skipping.\n")
                 progress.update(task_id, advance=1)
                 continue
             output_dir.mkdir(exist_ok=True, parents=True)
@@ -506,7 +557,7 @@ def main():
 
             # Load the segmentation image if needed.
             seg_img = None
-            if seg_img_path is not None:
+            if seg_img_path is not None and (not mean_tags or 'mean_in_seg' in pending_means):
                 seg_img = load_3D_img(seg_img_path, verbose=args.verbose)
 
                 if args.stpt:
@@ -575,13 +626,23 @@ def main():
             if args.type == 'label_densities':
                 calculate_regional_densities(sample_path, regional_volumes_in_seg_df, regional_volumes_df, args.condition, density_type=args.type, output_dir_name=args.output_dir, tags=tags)
 
-            # Calculate regional means
-            if args.type == 'mean':
-                calculate_regional_means(sample_path, intensity_img, atlas_img, args.condition, region_info_df, mean_type='mean', seg_img=None, output_dir_name=args.output_dir, tags=tags)
+            # Calculate all missing mean outputs in one traversal.
+            if pending_means:
+                totals = accumulate_regional_means(intensity_img, atlas_img, seg_img,
+                                                  tuple(pending_means), args.block_size)
+                for mean_type, metric_tags in pending_means.items():
+                    calculate_regional_means(sample_path, intensity_img, atlas_img,
+                                             args.condition, region_info_df,
+                                             mean_type=mean_type, seg_img=seg_img,
+                                             output_dir_name=args.output_dir, tags=metric_tags,
+                                             block_size=args.block_size, precomputed=totals[mean_type])
+                del totals
 
-            # Calculate regional means in segmentation mask within each region
-            if args.type == 'mean_in_seg':
-                calculate_regional_means(sample_path, intensity_img, atlas_img, args.condition, region_info_df, mean_type='mean_in_seg', seg_img=seg_img, output_dir_name=args.output_dir, tags=tags)
+            # Drop large arrays before loading the next sample. Otherwise the
+            # old volume stays alive while the next load_3D_img call executes.
+            del atlas_img, intensity_img, seg_img
+            if args.type in ('label_volumes', 'label_densities'):
+                del segmented_regions
 
             progress.update(task_id, advance=1)
     
