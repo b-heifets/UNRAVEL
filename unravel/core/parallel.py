@@ -72,7 +72,13 @@ def iter_blocks(arrays, block_size, order='K'):
         return
     if block_size == 0:
         # Independently flattening in K order would misalign mixed-layout inputs.
-        common_order = 'F' if order == 'F' else 'C'
+        if order == 'K':
+            # Choose the common logical order requiring the fewest copy bytes.
+            c_bytes = sum(a.nbytes for a in arrays if not a.flags.c_contiguous)
+            f_bytes = sum(a.nbytes for a in arrays if not a.flags.f_contiguous)
+            common_order = 'F' if f_bytes < c_bytes else 'C'
+        else:
+            common_order = order
         blocks = tuple(a.ravel(order=common_order).view() for a in arrays)
         for block in blocks:
             block.flags.writeable = False

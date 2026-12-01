@@ -22,7 +22,9 @@ import numpy as np
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('-i', '--intensity', required=True)
+    p.add_argument('-i', '--intensity', help='Required for mean benchmarks.')
+    p.add_argument('-t', '--type', choices=['mean', 'mean_in_seg', 'region_volumes', 'label_volumes', 'label_densities'],
+                   help='Benchmark metric. Default: both means with -s, otherwise mean.')
     p.add_argument('-a', '--atlas', required=True)
     p.add_argument('-s', '--segmentation', help='If supplied, benchmark both means by default.')
     p.add_argument('--seg-only', action='store_true')
@@ -36,8 +38,15 @@ def main():
     args = p.parse_args()
     if args.repeats < 1 or min(args.block_sizes) < 0 or args.max_voxels < 0:
         p.error('Invalid repeats, block size or voxel limit')
-    if args.seg_only and not args.segmentation:
-        p.error('--seg-only requires -s')
+    metric_type = args.type or ('mean_in_seg' if args.segmentation else 'mean')
+    is_volume = metric_type in ('region_volumes', 'label_volumes', 'label_densities')
+    need_seg = metric_type in ('mean_in_seg', 'label_volumes', 'label_densities')
+    if need_seg and not args.segmentation:
+        p.error(f'-t {metric_type} requires -s')
+    if not is_volume and not args.intensity:
+        p.error('Mean benchmarks require -i')
+    if args.seg_only and metric_type != 'mean_in_seg':
+        p.error('--seg-only requires mean_in_seg')
     if 0 in args.block_sizes:
         print('WARNING: full-array mode may exhaust RAM; use only if sufficient memory is available.', flush=True)
     from unravel.core.parallel import available_cpus, resolve_jobs
@@ -47,42 +56,46 @@ def main():
         p.error(str(exc))
     configs = list(dict.fromkeys((bs, 1 if bs == 0 else j, order)
                                  for bs, j, order in product(args.block_sizes, workers, args.orders)))
-    # For full-array mode K and C are identical by design.
-    configs = list(dict.fromkeys((bs, j, 'C' if bs == 0 and order == 'K' else order)
-                                 for bs, j, order in configs))
     # Put the serial baseline first if requested.
     configs.sort(key=lambda c: (c[1] != 1, c[0] == 0))
     print(f'Available logical CPUs: {available_cpus()}; resolved workers: {workers}', flush=True)
     print(f'Testing {len(configs)} configurations x {args.repeats} repeat(s)', flush=True)
+    func_name = 'accumulate_regional_volumes' if is_volume else 'accumulate_regional_means'
     if args.script:
-        accumulate = runpy.run_path(str(args.script))['accumulate_regional_means']
+        accumulate = runpy.run_path(str(args.script)).get(func_name)
     else:
         ep = next(iter(entry_points(group='console_scripts', name='rstats')), None)
         if ep is None:
             p.error('rstats entry point not found; supply --script /path/to/rstats.py')
-        accumulate = getattr(importlib.import_module(ep.module), 'accumulate_regional_means', None)
-        if accumulate is None:
-            p.error('Installed rstats does not have the updated accumulator; install it or use --script.')
+        accumulate = getattr(importlib.import_module(ep.module), func_name, None)
+    if accumulate is None:
+        p.error(f'Installed rstats lacks {func_name}; install the updated script or use --script.')
     if not {'jobs', 'order'}.issubset(inspect.signature(accumulate).parameters):
         p.error('Install the threaded rstats.py and core/parallel.py before benchmarking.')
     from unravel.core.img_io import load_3D_img
 
     t0 = perf_counter()
     atlas = load_3D_img(Path(args.atlas))
-    intensity = load_3D_img(Path(args.intensity), channel=args.channel)
-    seg = load_3D_img(Path(args.segmentation)) if args.segmentation else None
+    intensity = None if is_volume else load_3D_img(Path(args.intensity), channel=args.channel)
+    seg = load_3D_img(Path(args.segmentation)) if need_seg else None
     print(f'Image loading: {perf_counter()-t0:.2f} s', flush=True)
-    if intensity.shape != atlas.shape or (seg is not None and seg.shape != atlas.shape):
+    if (intensity is not None and intensity.shape != atlas.shape) or (seg is not None and seg.shape != atlas.shape):
         raise ValueError('Image shapes do not match')
     if args.max_voxels and atlas.ndim > 0 and atlas.size:
         plane_size = int(np.prod(atlas.shape[1:]))
         n = min(atlas.shape[0], max(1, args.max_voxels // plane_size))
-        atlas, intensity = atlas[:n], intensity[:n]
+        atlas = atlas[:n]
+        if intensity is not None:
+            intensity = intensity[:n]
         if seg is not None:
             seg = seg[:n]
-    metrics = ('mean_in_seg',) if args.seg_only else ('mean', 'mean_in_seg') if seg is not None else ('mean',)
+    if is_volume:
+        metrics = {'region_volumes': ('volumes',), 'label_volumes': ('label_volumes',),
+                   'label_densities': ('volumes', 'label_volumes')}[metric_type]
+    else:
+        metrics = ('mean_in_seg',) if args.seg_only else ('mean', 'mean_in_seg') if need_seg else ('mean',)
     print(f'Shape: {atlas.shape}; voxels: {atlas.size:,}; metrics: {metrics}', flush=True)
-    print(f'Dtypes: atlas={atlas.dtype}, intensity={intensity.dtype}, seg={None if seg is None else seg.dtype}', flush=True)
+    print(f'Dtypes: atlas={atlas.dtype}, intensity={None if intensity is None else intensity.dtype}, seg={None if seg is None else seg.dtype}', flush=True)
     for name, array in [('atlas', atlas), ('intensity', intensity), ('seg', seg)]:
         if array is not None:
             print(f'{name}: strides={array.strides}; C={array.flags.c_contiguous}; F={array.flags.f_contiguous}', flush=True)
@@ -93,15 +106,19 @@ def main():
     for repeat in range(args.repeats):
         for bs, j, order in (configs if repeat % 2 == 0 else configs[::-1]):
             t0 = perf_counter()
-            result = accumulate(intensity, atlas, seg, metrics, bs, jobs=j, order=order)
+            result = (accumulate(atlas, seg, metrics, bs, jobs=j, order=order) if is_volume
+                      else accumulate(intensity, atlas, seg, metrics, bs, jobs=j, order=order))
             elapsed = perf_counter() - t0
             if reference is None:
                 reference = result
             for metric in metrics:
-                counts, sums = result[metric]
-                ref_counts, ref_sums = reference[metric]
-                np.testing.assert_array_equal(counts, ref_counts)
-                np.testing.assert_allclose(sums, ref_sums, rtol=1e-10, atol=1e-8, equal_nan=True)
+                if is_volume:
+                    np.testing.assert_array_equal(result[metric], reference[metric])
+                else:
+                    counts, sums = result[metric]
+                    ref_counts, ref_sums = reference[metric]
+                    np.testing.assert_array_equal(counts, ref_counts)
+                    np.testing.assert_allclose(sums, ref_sums, rtol=1e-10, atol=1e-8, equal_nan=True)
             timings[bs, j, order].append(elapsed)
             print(f'Run {repeat+1}: {bs or "full":>10} | jobs={j:3} | order={order} | '
                   f'{elapsed:9.2f} s | {atlas.size/elapsed/1e6:7.2f} Mvox/s | matched', flush=True)
@@ -122,7 +139,9 @@ def main():
                     key=lambda c: (c[1], c[0] == 0, c[0], median(timings[c])))
     for label, (bs, j, order) in [('Fastest tested setting', best),
                                    ('Conservative setting within 5% of fastest', near_best)]:
-        print(f'{label}: -bs {bs} -j {j} --block-order {order}')
+        print(f'{label}: -bs {bs} -j {j} (benchmark traversal order: {order})')
+    if best[2] != 'K':
+        print('Non-default traversal order won this benchmark; rstats uses automatic K order.')
 
 
 if __name__ == '__main__':
