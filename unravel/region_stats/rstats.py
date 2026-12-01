@@ -28,6 +28,7 @@ Outputs:
     - Tags default to the intensity and/or segmentation image basenames (without image extensions). Atlas-only volumes have no automatic tag.
     - Use -tag to supply custom tags; each automatic tag is limited to 32 characters. Custom tags apply to both mean outputs in a combined run.
     - mean_in_seg also calculates mean unless --seg-only is supplied. Existing outputs are skipped independently.
+    - Mean calculations use threaded blocks (-bs 250000, -j 50% by default). Use -j 1 for serial blocks or -bs 0 for serial full-array mode.
     - For mean-based metrics, CSVs include both a support column (voxel count in region or regional segmentation) and the mean intensity column (e.g., mean intensity in the region or mean intensity in the segmentation mask within the region)
 
 Note: 
@@ -48,7 +49,7 @@ Usage if the native atlas is not available; it is not saved (faster):
     rstats -s rel_path/segmentation_image.nii.gz -m path/atlas_split.nii.gz -c Saline --dirs sample14 sample36 [-2p] [-t cell_densities] [-md parameters/metadata.txt] [-cc 6] [-ro reg_outputs] [-fri autofl_50um_masked_fixed_reg_input.nii.gz] [-r 50] [-csv CCFv3-2020__regionID_side_IDpath_region_abbr.csv] [-mi] [-d list of paths] [-p sample??] [-v]
 
 Usage for regional mean intensity and mean intensity within segmented voxels:
------------------------------------------------------------------------------
+---------------------------------------------------------------------
     rstats -t mean_in_seg -s iba1_seg/iba1_seg_1.nii.gz -i iba1_rb20 -m path/atlas_split.nii.gz -c Saline -d <Path to dir with Saline samples>
 """
 
@@ -65,6 +66,7 @@ from rich.traceback import install
 from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
 
 from unravel.core.config import Configuration
+from unravel.core.parallel import DEFAULT_JOBS, resolve_jobs, parallel_block_reduce
 from unravel.core.img_io import load_3D_img, load_image_metadata_from_txt
 from unravel.core.utils import get_pad_percent, log_command, verbose_start_msg, verbose_end_msg, print_func_name_args_times, initialize_progress_bar, get_samples
 from unravel.warp.to_native import to_native
@@ -84,7 +86,9 @@ def parse_args():
     key_opts.add_argument('-2p', '--stpt', help='For serial-2 photon data, use this flag to interleave blank slices (prevents cells from fusing across slices during counting). Only use with -t <counts or cell_densities>.', action='store_true', default=False)
 
     opts = parser.add_argument_group('Optional arguments')
-    opts.add_argument('-bs', '--block_size', type=int, default=DEFAULT_BLOCK_SIZE, help='Voxels per block for mean calculations. Default: 1000000. Use 0 to process full arrays (high RAM usage).', action=SM)
+    opts.add_argument('-bs', '--block_size', type=int, default=DEFAULT_BLOCK_SIZE, help='Voxels per block for mean calculations. Default: 250000. Use 0 for sequential full-array processing (high RAM usage).', action=SM)
+    opts.add_argument('-j', '--jobs', default=DEFAULT_JOBS, help='Worker threads for mean calculations: integer or percentage of available logical CPUs (e.g., 4, 25%, 100%). Default: 50%.', action=SM)
+    opts.add_argument('--block-order', choices=['K', 'C', 'F'], default='K', help='Block traversal order: K (stride-aware, default), C or F.', action=SM)
     opts.add_argument('--seg-only', action='store_true', help='With mean_in_seg, calculate only the segmented mean rather than both means.')
     opts.add_argument('-tag', '--tag', nargs='*', default=None, help='Output filename tags. Default: automatically derived from input image names. Specify multiple tags separated by spaces. Custom tags are used for both outputs when calculating both means.', action=SM)
     opts.add_argument('-o', '--output_dir', help='Output subdirectory within each sample directory. Default: regional_stats', default='regional_stats', action=SM)
@@ -112,7 +116,7 @@ def parse_args():
 # TODO: Using the sample_key.csv would be better for batch processing than using -c for the condition. Then `agg` and `prepend` can be used.
 # TODO: Check other parameters of cc3d.connected_components to see if processing can be sped up (e.g., binary_image=True; may need to update cc3d first)
 
-DEFAULT_BLOCK_SIZE = 1_000_000
+DEFAULT_BLOCK_SIZE = 250_000
 MAX_AUTO_TAG_LENGTH = 32
 IMAGE_SUFFIXES = ('.ome.tiff', '.ome.tif', '.ome.zarr', '.nii.gz', '.tiff', '.tif', '.nii', '.czi', '.zarr', '.hdf5', '.h5')
 SEG_TYPES = {'counts', 'cell_densities', 'label_volumes', 'label_densities', 'mean_in_seg'}
@@ -387,11 +391,13 @@ def interleave_blank_slices(img):
     return img_interleaved
 
 def accumulate_regional_means(intensity_img, atlas_img, seg_img=None,
-                              mean_types=('mean',), block_size=DEFAULT_BLOCK_SIZE):
+                              mean_types=('mean',), block_size=DEFAULT_BLOCK_SIZE,
+                              jobs=DEFAULT_JOBS, order='K'):
     """Return {metric: (voxel counts, intensity sums)} without writing CSVs.
 
-    block_size=0 uses full arrays; positive values bound the temporary arrays.
-    All operands are traversed in a common logical order, independent of strides.
+    Workers accumulate independent totals, then merge them in slab order.
+    block_size=0 uses whole arrays sequentially; positive sizes bound temporary
+    arrays per worker. All inputs are traversed in the same logical order.
     """
     mean_types = tuple(dict.fromkeys(mean_types))
     if not mean_types or set(mean_types) - MEAN_TYPES:
@@ -403,49 +409,54 @@ def accumulate_regional_means(intensity_img, atlas_img, seg_img=None,
     need_seg = 'mean_in_seg' in mean_types
     if need_seg and (seg_img is None or seg_img.shape != atlas_img.shape):
         raise ValueError("Segmentation is required and must match the atlas shape for mean_in_seg")
-    # Preserve the legacy conversion to integer atlas labels (some loaders return floats).
+
+    # Preserve the previous integer-label conversion semantics.
     max_region_id = int(atlas_img.max()) if atlas_img.size else 0
     n = max(1, max_region_id + 1)
-    totals = {metric: (np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.float64))
-              for metric in mean_types}
-    def add(metric, labels, values):
+
+    def initialize():
+        return {metric: (np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.float64))
+                for metric in mean_types}
+
+    def add(totals, metric, labels, values):
         labels = labels.astype(np.int64, copy=False)
         values = values.astype(np.float64, copy=False)
         counts, sums = totals[metric]
         counts += np.bincount(labels, minlength=n)
         sums += np.bincount(labels, weights=values, minlength=n)
 
-    def process(blocks):
+    def process(totals, blocks):
         labels, values = blocks[:2]
         if 'mean' in totals:
             labels = labels.astype(np.int64, copy=False)
             values = values.astype(np.float64, copy=False)
-            add('mean', labels, values)
+            add(totals, 'mean', labels, values)
         if need_seg:
             mask = blocks[2] > 0
             if mask.any():
-                add('mean_in_seg', labels[mask], values[mask])
+                add(totals, 'mean_in_seg', labels[mask], values[mask])
 
-    operands = [atlas_img, intensity_img] + ([seg_img] if need_seg else [])
-    if block_size == 0:
-        process([operand.ravel(order='C') for operand in operands])
-    else:
-        with np.nditer(operands, flags=['external_loop', 'buffered', 'zerosize_ok'],
-                       op_flags=[['readonly']] * len(operands), order='C',
-                       buffersize=block_size) as iterator:
-            for blocks in iterator:
-                process(blocks)
-    return totals
+    def merge(totals, partial):
+        for metric in mean_types:
+            counts, sums = totals[metric]
+            other_counts, other_sums = partial[metric]
+            counts += other_counts
+            sums += other_sums
+
+    operands = (atlas_img, intensity_img) + ((seg_img,) if need_seg else ())
+    return parallel_block_reduce(operands, process, initialize, merge,
+                                 block_size=block_size, jobs=jobs, order=order)
 
 
 def calculate_regional_means(sample_path, intensity_img, atlas_img, condition,
                              region_info_df, mean_type='mean', seg_img=None,
                              output_dir_name='regional_stats', tags=(),
-                             block_size=DEFAULT_BLOCK_SIZE, precomputed=None):
+                             block_size=DEFAULT_BLOCK_SIZE, precomputed=None,
+                             jobs=DEFAULT_JOBS, order='K'):
     """Write one regional mean CSV, optionally using shared precomputed totals."""
     if precomputed is None:
         precomputed = accumulate_regional_means(intensity_img, atlas_img, seg_img,
-                                               (mean_type,), block_size)[mean_type]
+                                               (mean_type,), block_size, jobs=jobs, order=order)[mean_type]
     voxel_counts, intensity_sums = precomputed
 
     sample_name = sample_path.name
@@ -496,6 +507,14 @@ def main():
         raise ValueError("--seg-only requires -t mean_in_seg")
     if args.type in MEAN_TYPES and args.block_size == 0:
         print("[yellow]Warning: full-array mean calculations can require substantial RAM.[/yellow]")
+
+    worker_count = resolve_jobs(args.jobs)
+    if args.type in MEAN_TYPES:
+        if args.block_size == 0:
+            worker_count = 1
+        if args.verbose:
+            print(f"    Mean calculation: up to {worker_count} worker(s), "
+                  f"block size {args.block_size or 'full'}, order {args.block_order}")
 
     custom_tags = validate_tags(args.tag) if args.tag is not None else None
     sample_paths = get_samples(args.dirs, args.pattern, args.verbose)
@@ -629,7 +648,8 @@ def main():
             # Calculate all missing mean outputs in one traversal.
             if pending_means:
                 totals = accumulate_regional_means(intensity_img, atlas_img, seg_img,
-                                                  tuple(pending_means), args.block_size)
+                                                  tuple(pending_means), args.block_size,
+                                                  jobs=worker_count, order=args.block_order)
                 for mean_type, metric_tags in pending_means.items():
                     calculate_regional_means(sample_path, intensity_img, atlas_img,
                                              args.condition, region_info_df,
