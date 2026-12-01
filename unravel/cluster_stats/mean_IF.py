@@ -104,6 +104,7 @@ def parse_args():
 
     return parser.parse_args()
 
+# TODO: With rstats, data from all samples is consolidated into a single CSV per metric. This could be done here too
 
 def _has_values(values):
     """Return True when an optional nargs list has at least one value."""
