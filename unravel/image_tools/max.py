@@ -32,17 +32,14 @@ def parse_args():
 
 
 def find_max_intensity(file_path):
-    """Find the maximum intensity value in the NIfTI image file."""
-    # Load the .nii.gz file
+    """Find the maximum intensity value in a NIfTI image."""
     nii_img = nib.load(file_path)
-    
-    # Get the data from the file
-    data = nii_img.get_fdata(dtype=np.float32)
-    
-    # Find the maximum intensity value in the data
-    max_intensity = int(data.max())
-    
-    return max_intensity
+
+    # Preserve the image's datatype and apply NIfTI scaling if needed
+    data = np.asanyarray(nii_img.dataobj)
+
+    # Ignore NaN values and preserve numerical precision
+    return np.nanmax(data).item()
 
 
 @log_command
