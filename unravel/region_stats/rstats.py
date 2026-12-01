@@ -28,7 +28,10 @@ Outputs:
     - Tags default to the intensity and/or segmentation image basenames (without image extensions). Atlas-only volumes have no automatic tag.
     - Use -tag to supply custom tags; each automatic tag is limited to 32 characters. Custom tags apply to both mean outputs in a combined run.
     - mean_in_seg also calculates mean unless --seg-only is supplied. Existing outputs are skipped independently.
-    - Mean and volume calculations use threaded blocks (-bs 250000, -j 50% by default). Use -j 1 for serial blocks or -bs 0 for serial full-array mode.
+    - Mean and volume calculations use threaded blocks (-bs 250000 by default).
+    - Automatic workers: up to 4 workers for means and volumes, limited to 50% of available logical CPUs. Use -j to override.
+    - Existing primary CSVs are skipped. Missing densities reuse existing compatible counts and volume CSVs in the output directory.
+    - Use -f to regenerate requested outputs and their dependencies. Reuse assumes unchanged atlas, images, and measurement settings; use a different output directory or tags for different analyses.
     - For mean-based metrics, CSVs include both a support column (voxel count in region or regional segmentation) and the mean intensity column (e.g., mean intensity in the region or mean intensity in the segmentation mask within the region)
 
 Note: 
@@ -67,7 +70,7 @@ from rich.traceback import install
 from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
 
 from unravel.core.config import Configuration
-from unravel.core.parallel import DEFAULT_JOBS, resolve_jobs, parallel_block_reduce
+from unravel.core.parallel import resolve_jobs, parallel_block_reduce
 from unravel.core.img_io import load_3D_img, load_image_metadata_from_txt
 from unravel.core.utils import get_pad_percent, log_command, verbose_start_msg, verbose_end_msg, print_func_name_args_times, initialize_progress_bar, get_samples
 from unravel.warp.to_native import to_native
@@ -88,7 +91,8 @@ def parse_args():
 
     opts = parser.add_argument_group('Optional arguments')
     opts.add_argument('-bs', '--block_size', type=int, default=DEFAULT_BLOCK_SIZE, help='Voxels per block for mean and volume calculations. Default: 250000. Use 0 for sequential full-array processing (high RAM usage).', action=SM)
-    opts.add_argument('-j', '--jobs', default=DEFAULT_JOBS, help='Worker threads for mean and volume calculations: integer or percentage of available logical CPUs (e.g., 4, 25%, 100%). Default: 50%.', action=SM)
+    opts.add_argument('-j', '--jobs', default=None, help='Worker threads (integer or percentage). Default: up to 4 workers for means and volumes, limited to 50% of available CPUs.', action=SM)
+    opts.add_argument('-f', '--force', action='store_true', help='Recalculate requested CSVs and their dependencies even if they exist.')
     opts.add_argument('--seg-only', action='store_true', help='With mean_in_seg, calculate only the segmented mean rather than both means.')
     opts.add_argument('-tag', '--tag', nargs='*', default=None, help='Output filename tags. Default: automatically derived from input image names. Specify multiple tags separated by spaces. Custom tags are used for both outputs when calculating both means.', action=SM)
     opts.add_argument('-o', '--output_dir', help='Output subdirectory within each sample directory. Default: regional_stats', default='regional_stats', action=SM)
@@ -117,11 +121,49 @@ def parse_args():
 # TODO: Check other parameters of cc3d.connected_components to see if processing can be sped up (e.g., binary_image=True; may need to update cc3d first)
 
 DEFAULT_BLOCK_SIZE = 250_000
+DEFAULT_WORKERS = 4
 MAX_AUTO_TAG_LENGTH = 32
 IMAGE_SUFFIXES = ('.ome.tiff', '.ome.tif', '.ome.zarr', '.nii.gz', '.tiff', '.tif', '.nii', '.czi', '.zarr', '.hdf5', '.h5')
 SEG_TYPES = {'counts', 'cell_densities', 'label_volumes', 'label_densities', 'mean_in_seg'}
 MEAN_TYPES = {'mean', 'mean_in_seg'}
 VOLUME_TYPES = {'volumes', 'label_volumes'}
+
+
+def resolve_rstats_jobs(jobs=None):
+    """Default to up to four workers and at most half of available CPUs."""
+    if jobs is not None:
+        return resolve_jobs(jobs)
+    return min(DEFAULT_WORKERS, resolve_jobs("50%"))
+
+
+def read_cached_metric(path, region_info_df, value_col, *, counts=False):
+    """Validate a reusable CSV against the current region table and sample column.
+
+    This does not establish image/atlas provenance; use -f for changed inputs.
+    """
+    try:
+        df = pd.read_csv(path)
+        metadata = list(region_info_df.columns)
+        if set(df.columns) != set(metadata + [value_col]) or not df.columns.is_unique:
+            raise ValueError('unexpected columns')
+        if not df['Region_ID'].is_unique or not region_info_df['Region_ID'].is_unique:
+            raise ValueError('duplicate region IDs')
+        expected = region_info_df.set_index('Region_ID').sort_index()
+        actual = df.set_index('Region_ID').sort_index()
+        if not actual.index.equals(expected.index):
+            raise ValueError('region IDs differ')
+        pd.testing.assert_frame_equal(actual[expected.columns], expected,
+                                      check_dtype=False, check_exact=True)
+        values = pd.to_numeric(df[value_col], errors='raise')
+        if not np.isfinite(values).all() or (values < 0).any():
+            raise ValueError('nonfinite or negative values')
+        if counts and (values % 1 != 0).any():
+            raise ValueError('noninteger cell counts')
+        df[value_col] = values
+    except (OSError, ValueError, KeyError, AssertionError) as exc:
+        raise ValueError(f'Cannot reuse {path}: {exc}. Use -f to regenerate.') from exc
+    print(f'    Reusing {path.name}')
+    return df
 
 
 def resolve_input(sample_path, pattern):
@@ -286,7 +328,7 @@ def count_cells_in_regions(sample_path, seg_img, atlas_img, connectivity, condit
 
 
 def accumulate_regional_volumes(atlas_img, seg_img=None, volume_types=('volumes',),
-                                block_size=DEFAULT_BLOCK_SIZE, jobs=DEFAULT_JOBS,
+                                block_size=DEFAULT_BLOCK_SIZE, jobs=None,
                                 order='K'):
     """Return {metric: int64 voxel counts} using bounded shared-memory blocks.
 
@@ -320,13 +362,13 @@ def accumulate_regional_volumes(atlas_img, seg_img=None, volume_types=('volumes'
 
     operands = (atlas_img, seg_img) if need_seg else (atlas_img,)
     return parallel_block_reduce(operands, process, initialize, merge,
-                                 block_size=block_size, jobs=jobs, order=order)
+                                 block_size=block_size, jobs=resolve_rstats_jobs(jobs), order=order)
 
 
 def calculate_regional_volumes(sample_path, atlas, region_ids, xy_res, z_res,
                                condition, region_info_df, output_suffix='volumes',
                                output_dir_name='regional_stats', tags=(),
-                               block_size=DEFAULT_BLOCK_SIZE, jobs=DEFAULT_JOBS,
+                               block_size=DEFAULT_BLOCK_SIZE, jobs=None,
                                precomputed=None):
     """Save regional volumes (mm³) using block-based or precomputed counts.
 
@@ -418,7 +460,7 @@ def interleave_blank_slices(img):
 
 def accumulate_regional_means(intensity_img, atlas_img, seg_img=None,
                               mean_types=('mean',), block_size=DEFAULT_BLOCK_SIZE,
-                              jobs=DEFAULT_JOBS, order='K'):
+                              jobs=None, order='K'):
     """Return {metric: (voxel counts, intensity sums)} without writing CSVs.
 
     Workers accumulate independent totals, then merge them in slab order.
@@ -471,14 +513,14 @@ def accumulate_regional_means(intensity_img, atlas_img, seg_img=None,
 
     operands = (atlas_img, intensity_img) + ((seg_img,) if need_seg else ())
     return parallel_block_reduce(operands, process, initialize, merge,
-                                 block_size=block_size, jobs=jobs, order=order)
+                                 block_size=block_size, jobs=resolve_rstats_jobs(jobs), order=order)
 
 
 def calculate_regional_means(sample_path, intensity_img, atlas_img, condition,
                              region_info_df, mean_type='mean', seg_img=None,
                              output_dir_name='regional_stats', tags=(),
                              block_size=DEFAULT_BLOCK_SIZE, precomputed=None,
-                             jobs=DEFAULT_JOBS, order='K'):
+                             jobs=None, order='K'):
     """Write one regional mean CSV, optionally using shared precomputed totals."""
     if precomputed is None:
         precomputed = accumulate_regional_means(intensity_img, atlas_img, seg_img,
@@ -532,13 +574,16 @@ def main():
     if args.type != 'counts' and args.block_size == 0:
         print("[yellow]Warning: full-array calculations can require substantial RAM.[/yellow]")
 
-    worker_count = resolve_jobs(args.jobs)
+    worker_count = resolve_rstats_jobs(args.jobs)
     if args.type != 'counts':
         if args.block_size == 0:
             worker_count = 1
         if args.verbose:
             print(f"    Block calculation: up to {worker_count} worker(s), "
                   f"block size {args.block_size or 'full'}")
+
+    if args.force:
+        print('[yellow]Force: requested outputs and dependencies will be recalculated. Other existing CSVs are not invalidated.[/yellow]')
 
     custom_tags = validate_tags(args.tag) if args.tag is not None else None
     sample_paths = get_samples(args.dirs, args.pattern, args.verbose)
@@ -576,14 +621,14 @@ def main():
                 pending_means = {}
                 for mean_type, metric_tags in mean_tags.items():
                     mean_output = output_dir / make_output_filename(sample_path, args.condition, f"regional_{mean_type}", metric_tags)
-                    if mean_output.exists():
+                    if mean_output.exists() and not args.force:
                         print(f"    {mean_output.name} already exists. Skipping.")
                     else:
                         pending_means[mean_type] = metric_tags
                 skip = not pending_means
             else:
                 pending_means = {}
-                skip = output.exists()
+                skip = output.exists() and not args.force
             if skip:
                 if not mean_tags:
                     print(f"\n    {output.name} already exists for {sample_path.name}. Skipping.\n")
@@ -591,84 +636,100 @@ def main():
                 continue
             output_dir.mkdir(exist_ok=True, parents=True)
 
-            # Load resolutions from metadata
-            metadata_path = sample_path / args.metadata
-            xy_res, z_res, _, _, _ = load_image_metadata_from_txt(metadata_path)
-            if xy_res is None:
-                print("    [red1]./sample??/parameters/metadata.txt is missing. Generate w/ io_metadata")
-                raise SystemExit(1)
-
-            # Load the segmentation image if needed.
-            seg_img = None
-            if seg_img_path is not None and (not mean_tags or 'mean_in_seg' in pending_means):
-                seg_img = load_3D_img(seg_img_path, verbose=args.verbose)
-
-                if args.stpt:
-                    print(f"    Interleaving slices for serial-2 photon data to prevent cells from fusing across slices during counting")
-                    seg_img = interleave_blank_slices(seg_img)
-
-            # Load or generate the native atlas image
-            if args.atlas_path is not None and Path(sample_path, args.atlas_path).exists():
-                atlas_path = sample_path / args.atlas_path
-                atlas_img = load_3D_img(atlas_path, verbose=args.verbose)
-            elif args.moving_img is not None and Path(args.moving_img).exists():
-                fixed_reg_input = sample_path / args.reg_outputs / args.fixed_reg_in
-                if not fixed_reg_input.exists():
-                    fixed_reg_input = sample_path / args.reg_outputs / "autofl_50um_fixed_reg_input.nii.gz"
-                pad_percent = get_pad_percent(sample_path / args.reg_outputs, args.pad_percent)
-                atlas_img = to_native(sample_path, args.reg_outputs, fixed_reg_input, args.moving_img, args.metadata, args.reg_res, args.miracl, int(0), 'multiLabel', output=None, pad_percent=pad_percent)
-            else:
-                print("    [red1]Atlas image not found. Please provide a path to the atlas image or the moving image")
-                raise SystemExit(1)
-
-            if args.stpt:
-                print(f"    Interleaving slices in atlas for serial-2 photon data to match segmentation image")
-                atlas_img = interleave_blank_slices(atlas_img)
-
-            intensity_img = None
-            if intensity_img_path is not None:
-                intensity_img = load_3D_img(intensity_img_path, channel=args.channel, verbose=args.verbose)
-
-            # Load the region information dataframe
-            if args.csv_path == 'CCFv3-2020__regionID_side_IDpath_region_abbr.csv' or args.csv_path == 'CCFv3-2017__regionID_side_IDpath_region_abbr.csv':
+            # Load metadata table before deciding whether cached dependencies are usable.
+            if args.csv_path in ('CCFv3-2020__regionID_side_IDpath_region_abbr.csv',
+                                 'CCFv3-2017__regionID_side_IDpath_region_abbr.csv'):
                 region_info_df = pd.read_csv(Path(__file__).parent.parent / 'core' / 'csvs' / args.csv_path)
             else:
                 region_info_df = pd.read_csv(args.csv_path)
 
-            # Count cells in regions
-            if args.type == 'counts' or args.type == 'cell_densities':
-                regional_counts_df, region_ids = count_cells_in_regions(sample_path, seg_img, atlas_img, args.connect, args.condition, region_info_df, stpt=args.stpt, min_voxels=args.min_voxels, output_dir_name=args.output_dir, tags=tags)
+            def metric_path(metric, metric_tags=()):
+                return output_dir / make_output_filename(sample_path, args.condition,
+                                                         f'regional_{metric}', metric_tags)
 
-            # Calculate all needed regional volume counts in a single traversal.
-            volume_metrics = []
-            if args.type in ('label_densities', 'label_volumes'):
-                volume_metrics.append('label_volumes')
-            if args.type in ('region_volumes', 'cell_densities', 'label_densities'):
-                volume_metrics.append('volumes')
+            value_col = f'{args.condition}_{sample_path.name}'
+            dependencies = {}
+            if args.type == 'cell_densities':
+                dependencies = {'cell_counts': tags, 'volumes': ()}
+            elif args.type == 'label_densities':
+                dependencies = {'label_volumes': tags, 'volumes': ()}
+            elif args.type == 'counts':
+                dependencies = {'cell_counts': tags}
+            elif args.type == 'label_volumes':
+                dependencies = {'label_volumes': tags}
+            elif args.type == 'region_volumes':
+                dependencies = {'volumes': tags}
+
+            cached = {}
+            for name, metric_tags in dependencies.items():
+                path = metric_path(name, metric_tags)
+                if not args.force and path.exists():
+                    cached[name] = read_cached_metric(path, region_info_df, value_col,
+                                                      counts=(name == 'cell_counts'))
+            missing = set(dependencies) - set(cached)
+            volume_metrics = [name for name in ('label_volumes', 'volumes') if name in missing]
+            need_seg = ('cell_counts' in missing or 'label_volumes' in missing
+                        or 'mean_in_seg' in pending_means)
+            need_atlas = bool(missing or pending_means)
+
+            # Load only the images and voxel dimensions actually needed.
+            if volume_metrics:
+                metadata_path = sample_path / args.metadata
+                xy_res, z_res, _, _, _ = load_image_metadata_from_txt(metadata_path)
+                if xy_res is None or z_res is None or not (np.isfinite(xy_res) and np.isfinite(z_res) and xy_res > 0 and z_res > 0):
+                    raise SystemExit(f'Missing voxel dimensions: {metadata_path}. Generate w/ io_metadata.')
+
+            seg_img = atlas_img = intensity_img = None
+            if need_seg:
+                seg_img = load_3D_img(seg_img_path, verbose=args.verbose)
+                if args.stpt:
+                    print('    Interleaving slices for serial-2 photon data')
+                    seg_img = interleave_blank_slices(seg_img)
+
+            if need_atlas:
+                # Load or generate the native atlas image
+                if args.atlas_path is not None and Path(sample_path, args.atlas_path).exists():
+                    atlas_path = sample_path / args.atlas_path
+                    atlas_img = load_3D_img(atlas_path, verbose=args.verbose)
+                elif args.moving_img is not None and Path(args.moving_img).exists():
+                    fixed_reg_input = sample_path / args.reg_outputs / args.fixed_reg_in
+                    if not fixed_reg_input.exists():
+                        fixed_reg_input = sample_path / args.reg_outputs / "autofl_50um_fixed_reg_input.nii.gz"
+                    pad_percent = get_pad_percent(sample_path / args.reg_outputs, args.pad_percent)
+                    atlas_img = to_native(sample_path, args.reg_outputs, fixed_reg_input, args.moving_img, args.metadata, args.reg_res, args.miracl, int(0), 'multiLabel', output=None, pad_percent=pad_percent)
+                else:
+                    print("    [red1]Atlas image not found. Please provide a path to the atlas image or the moving image")
+                    raise SystemExit(1)
+
+                if args.stpt:
+                    print(f"    Interleaving slices in atlas for serial-2 photon data to match segmentation image")
+                    atlas_img = interleave_blank_slices(atlas_img)
+
+            if pending_means:
+                intensity_img = load_3D_img(intensity_img_path, channel=args.channel, verbose=args.verbose)
+
+            if 'cell_counts' in missing:
+                cached['cell_counts'], _ = count_cells_in_regions(
+                    sample_path, seg_img, atlas_img, args.connect, args.condition,
+                    region_info_df, stpt=args.stpt, min_voxels=args.min_voxels,
+                    output_dir_name=args.output_dir, tags=tags)
+
             if volume_metrics:
                 volume_totals = accumulate_regional_volumes(
                     atlas_img, seg_img, volume_metrics, args.block_size, jobs=worker_count)
-                region_ids = region_info_df['Region_ID']
-                if 'label_volumes' in volume_totals:
-                    regional_volumes_in_seg_df = calculate_regional_volumes(
-                        sample_path, atlas_img, region_ids, xy_res, z_res, args.condition,
-                        region_info_df, output_suffix='label_volumes', output_dir_name=args.output_dir,
-                        tags=tags, precomputed=volume_totals['label_volumes'])
-                if 'volumes' in volume_totals:
-                    regional_volumes_df = calculate_regional_volumes(
-                        sample_path, atlas_img, region_ids, xy_res, z_res, args.condition,
-                        region_info_df, output_suffix='volumes', output_dir_name=args.output_dir,
-                        tags=tags if args.type == 'region_volumes' else (),
-                        precomputed=volume_totals['volumes'])
+                for name in volume_metrics:
+                    cached[name] = calculate_regional_volumes(
+                        sample_path, atlas_img, region_info_df['Region_ID'], xy_res,
+                        z_res, args.condition, region_info_df, output_suffix=name,
+                        output_dir_name=args.output_dir, tags=dependencies[name],
+                        precomputed=volume_totals[name])
                 del volume_totals
 
-            # Calculate regional cell densities
-            if args.type == 'cell_densities':
-                calculate_regional_densities(sample_path, regional_counts_df, regional_volumes_df, args.condition, density_type=args.type, output_dir_name=args.output_dir, tags=tags)
-            
-            # Calculate regional label densities
-            if args.type == 'label_densities':
-                calculate_regional_densities(sample_path, regional_volumes_in_seg_df, regional_volumes_df, args.condition, density_type=args.type, output_dir_name=args.output_dir, tags=tags)
+            if args.type in ('cell_densities', 'label_densities'):
+                numerator = 'cell_counts' if args.type == 'cell_densities' else 'label_volumes'
+                calculate_regional_densities(
+                    sample_path, cached[numerator], cached['volumes'], args.condition,
+                    density_type=args.type, output_dir_name=args.output_dir, tags=tags)
 
             # Calculate all missing mean outputs in one traversal.
             if pending_means:
