@@ -7,8 +7,8 @@ Prereqs:
     - ``rstats`` and ``agg`` to calculate regional stats and aggregate them to a single directory for analysis and plotting.
 
 Inputs:
-    - CSV files from rstats (example naming: <condition>_sample??_regional_<cell or label>_densities.csv or <condition>_sample??_regional_mean_in_seg.csv)
-    - CSV files from rstats (example naming: <condition>_sample??_regional_cell_densities.csv or <condition>_sample??_regional_mean_in_seg.csv)
+    - CSV files from rstats (e.g., <condition>_sample??__<tag>__regional_mean.csv or <condition>_sample??__<tag1>__<tag2>__regional_mean_in_seg.csv). Older filenames are also supported.
+    - Select one measurement and tag combination per run with -i (e.g., '`*`__561_rb20__regional_mean.csv').
     - Input CSV columns: Region_ID, Side, ID_Path, Region, Abbr, <OneWordCondition>_sample??
     - The <OneWordCondition>_sample?? column has the values for each region
     - sample?? should be one word too (e.g., sample07 not sample_07)
@@ -424,11 +424,12 @@ def main():
     if not file_list:
         print(f"\n[red1]No files found matching the pattern '{args.input}'.\n")
         return
-    is_label_density_input = any('label_densities' in str(f) for f in file_list)
+    is_label_density_input = any(Path(f).name.endswith('_regional_label_densities.csv') for f in file_list)
 
     # Aggregate the data for each sample into a single DataFrame. Start with the first file to get the metadata columns, then add the sample columns from each subsequent file.
     aggregated_df = pd.read_csv(file_list[0]).iloc[:, 0:5].copy()
 
+    column_sources = {}
     for file_name in file_list:
         file_df = pd.read_csv(file_name)
 
@@ -445,6 +446,14 @@ def main():
         file_df = file_df.rename(columns=rename_map)
 
         cols_to_add = [c for c in file_df.columns if c not in aggregated_df.columns[:5]]
+        for col in cols_to_add:
+            if col in column_sources:
+                raise SystemExit(
+                    f"Duplicate sample column {col!r} in:\n"
+                    f"  {column_sources[col]}\n  {file_name}\n"
+                    "Select one measurement and input tag combination using a more specific -i pattern."
+                )
+            column_sources[col] = file_name
         aggregated_df = pd.concat([aggregated_df, file_df[cols_to_add]], axis=1)
 
 
