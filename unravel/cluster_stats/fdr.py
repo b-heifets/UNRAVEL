@@ -6,9 +6,9 @@ Use ``cstats_fdr`` (``cstats_f``) from UNRAVEL to perform FDR correction on a 1 
 Inputs: 
     - p value map (e.g., `*`vox_p_`*`stat`*`.nii.gz from vstats)    
 
-Outputs saved in the output directory:
+Outputs saved in the output directory (only if at least one cluster meets the minimum size):
     - FDR-adjusted 1-p value map (1 - q value defines the threshold for cluster maps)
-    - Cluster information CSV
+    - Cluster information text file
     - Reversed cluster index image (output_dir/input_name_rev_cluster_index.nii.gz)
     - min_cluster_size_in_voxels.txt
     - p_value_threshold.txt
@@ -38,6 +38,7 @@ Usage
 
 import concurrent.futures
 import subprocess
+from tempfile import TemporaryDirectory
 import numpy as np
 import nibabel as nib
 from concurrent.futures import ThreadPoolExecutor
@@ -93,41 +94,48 @@ def fdr(input_path, fdr_path, mask_path, q_value):
     prefix = str(Path(input_path).name).replace('.nii.gz', '')
     adjusted_pval_output_path = fdr_path / f"{prefix}_q{q_value}_adjusted_1-p_values.nii.gz"
 
-    fdr_command = [
-        'fdr', 
-        '-i', str(input_path), 
-        '--oneminusp', 
-        '-m', str(mask_path), 
-        '-q', str(q_value),
-        '-a', str(adjusted_pval_output_path)
+    probability_threshold, stdout = run_fdr(
+        input_path, mask_path, q_value, adjusted_pval_output_path
+    )
+    print(stdout)
+    print(f'[default]1-p Threshold is:[/]\n{1 - probability_threshold}')
+    return adjusted_pval_output_path, probability_threshold
+
+
+def run_fdr(input_path, mask_path, q_value, adjusted_output=None):
+    """Run FSL FDR without printing; return the raw p threshold and stdout."""
+    command = [
+        'fdr', '-i', str(input_path), '--oneminusp',
+        '-m', str(mask_path), '-q', str(q_value),
     ]
-
-    result = subprocess.run(fdr_command, capture_output=True, text=True)    
+    if adjusted_output is not None:
+        command.extend(['-a', str(adjusted_output)])
+    result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
-        raise Exception(f"Error in FDR correction: {result.stderr}")
-    print(result.stdout)
-    probability_threshold = result.stdout.strip().split()[-1]
-    print(f'[default]1-p Threshold is:[/]\n{1-float(probability_threshold)}')
+        raise RuntimeError(f"FDR correction failed: {result.stderr}")
+    return float(result.stdout.strip().split()[-1]), result.stdout
 
-    return adjusted_pval_output_path, float(probability_threshold)
+
+def cluster_table(image, min_size, threshold, output_index=None):
+    """Return the FSL cluster table, optionally writing an index image."""
+    command = [
+        'cluster', '-i', str(image), '-t', str(threshold),
+        '--minextent=' + str(min_size), '--connectivity=6',
+    ]
+    if output_index is not None:
+        command.append('--oindex=' + str(output_index))
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"Cluster formation failed: {result.stderr}")
+    return result.stdout
+
 
 @print_func_name_args_times()
 def cluster_index(adj_p_val_img_path, min_size, threshold, output_index):
-    print('')
-    command = [
-        'cluster',
-        '-i', adj_p_val_img_path,
-        '-t', str(threshold),
-        '--oindex=' + str(output_index),
-        '--minextent=' + str(min_size),
-        '--connectivity=6'
-    ]
-    result = subprocess.run(command, capture_output=True, text=True)
-    if result.returncode != 0:
-        print("Error:", result.stderr)
-    else:
-        print("Output:", result.stdout)
-    return result.stdout
+    cluster_info = cluster_table(adj_p_val_img_path, min_size, threshold, output_index)
+    print("Output:", cluster_info)
+    return cluster_info
+
 
 @print_func_name_args_times()
 def reverse_clusters(cluster_index_img, output, data_type, cluster_index_nii):
@@ -198,56 +206,55 @@ def split_clusters_based_on_effect(rev_cluster_index_img, avg_img1, avg_img2, ou
 
 @print_func_name_args_times()
 def process_fdr_and_clusters(input, mask, q, min_size, avg_img1, avg_img2, output=None):
-    """Process FDR correction and cluster index generation for a given q value."""
-    if output is None:
-        fdr_dir_name = f"{Path(input).name[:-7]}_q{q}"
-    else:
-        fdr_dir_name = f"{output}_q{q}"
-    fdr_path = Path(input).parent / fdr_dir_name
-    output = Path(fdr_path, f"{fdr_dir_name}_rev_cluster_index.nii.gz")
-    if output.exists():
-        return "The FDR-corrected reverse cluster index exists, skipping..."
-    fdr_path.mkdir(exist_ok=True, parents=True)
+    """Publish a q directory only after successful formation of nonempty clusters."""
+    if not 0 < q < 1:
+        raise ValueError("q must be between 0 and 1 (exclusive).")
+    if min_size < 1:
+        raise ValueError("Minimum cluster size must be positive.")
 
-    # Perform FDR Correction
-    adjusted_pval_output_path, probability_threshold = fdr(input, fdr_path, mask, q)
+    prefix = Path(input).name[:-7] if output is None else output
+    target = Path(input).parent / f"{prefix}_q{q}"
+    name = target.name
+    final_index = target / f"{name}_rev_cluster_index.nii.gz"
+    if final_index.exists():
+        return f"q={q}: existing cluster index, skipping ({final_index})"
+    if target.exists():
+        raise FileExistsError(f"Incomplete output directory exists: {target}. Move it before rerunning.")
+    target.parent.mkdir(exist_ok=True, parents=True)
 
-    # Save the probability threshold and the 1-P threshold to a .txt file
-    with open(fdr_path / "p_value_threshold.txt", "w") as f:
-        f.write(f"{probability_threshold}\n")
-    with open(fdr_path / "1-p_value_threshold.txt", "w") as f:
-        f.write(f"{1 - probability_threshold}\n")
+    # Stage on the same filesystem so completed directories can be renamed
+    # atomically. Empty results and failed runs leave no new q directory.
+    with TemporaryDirectory(prefix='.cstats_fdr_', dir=target.parent) as tmp:
+        stage = Path(tmp) / name
+        stage.mkdir()
+        staged_index = stage / final_index.name
+        adjusted, probability_threshold = fdr(input, stage, mask, q)
+        cluster_index_path = stage / f"{name}_cluster_index.nii.gz"
+        cluster_info = cluster_index(adjusted, min_size, 1 - float(q), cluster_index_path)
 
-    # Save the min cluster size to a .txt file
-    with open(fdr_path / "min_cluster_size_in_voxels.txt", "w") as f:
-        f.write(f"{min_size}\n")
+        cluster_nii = nib.load(cluster_index_path)
+        cluster_img = np.asanyarray(cluster_nii.dataobj).squeeze()
+        max_cluster_id = int(cluster_img.max())
+        if max_cluster_id == 0:
+            return f"q={q}: no clusters >= {min_size} voxels; no output saved."
 
-    # Generate cluster index
-    cluster_index_path = f"{fdr_path}/{fdr_dir_name}_cluster_index.nii.gz"
-    thres = 1 - float(q)
-    cluster_info = cluster_index(adjusted_pval_output_path, min_size, thres, cluster_index_path)
+        (stage / "p_value_threshold.txt").write_text(f"{probability_threshold}\n")
+        (stage / "1-p_value_threshold.txt").write_text(f"{1 - probability_threshold}\n")
+        (stage / "min_cluster_size_in_voxels.txt").write_text(f"{min_size}\n")
+        (stage / f"{name}_cluster_info.txt").write_text(cluster_info)
 
-    # Save the cluster info
-    with open(fdr_path / f"{fdr_dir_name}_cluster_info.txt", "w") as f:
-        f.write(cluster_info)
+        # Preserve labels even if more than 65,535 clusters are present.
+        data_type = np.min_scalar_type(max_cluster_id)
+        cluster_img = cluster_img.astype(data_type)
+        reversed_img = reverse_clusters(cluster_img, staged_index, data_type, cluster_nii)
+        split_clusters_based_on_effect(
+            reversed_img, avg_img1, avg_img2, staged_index,
+            max_cluster_id, data_type, cluster_nii
+        )
+        cluster_index_path.unlink()
+        stage.rename(target)
 
-    # Load the cluster index and convert to an ndarray
-    cluster_index_nii = nib.load(cluster_index_path)
-    cluster_index_img = np.asanyarray(cluster_index_nii.dataobj, dtype=np.uint16).squeeze()
-
-    # Lower the data type if the max cluster ID is less than 256 
-    max_cluster_id = int(cluster_index_img.max())
-    data_type = np.uint16 if max_cluster_id >= 256 else np.uint8
-    cluster_index_img = cluster_index_img.astype(data_type)
-
-    # Reverse cluster ID order in cluster_index and save it
-    rev_cluster_index_img = reverse_clusters(cluster_index_img, output, data_type, cluster_index_nii)
-
-    # Split the cluster index based on the effect directions
-    split_clusters_based_on_effect(rev_cluster_index_img, avg_img1, avg_img2, output, max_cluster_id, data_type, cluster_index_nii)
-
-    # Remove the original cluster index file
-    Path(cluster_index_path).unlink()
+    return f"q={q}: saved {max_cluster_id} clusters to {target}"
 
 @log_command
 def main():
@@ -257,23 +264,26 @@ def main():
     verbose_start_msg()
 
     # Prepare directory paths and outputs
-    results = []
+    errors = []
     with ThreadPoolExecutor(max_workers=args.threads) as executor:
         future_to_q = {
             executor.submit(process_fdr_and_clusters, args.input, args.mask, q, args.min_size, args.avg_img1, args.avg_img2, args.output): q
-            for q in args.q_value
+            for q in dict.fromkeys(args.q_value)
         }
         
         for future in concurrent.futures.as_completed(future_to_q):
             q_value = future_to_q[future]
             try:
                 result = future.result()
-                results.append((q_value, result))
+                print(result)
             except Exception as exc:
                 print(f'{q_value} generated an exception: {exc}')
+                errors.append((q_value, exc))
 
     verbose_end_msg()
-    
+    if errors:
+        raise RuntimeError(f"FDR processing failed for {len(errors)} q value(s).") from errors[0][1]
+
 
 if __name__ == '__main__':
     main()
