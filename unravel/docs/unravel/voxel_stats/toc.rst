@@ -8,6 +8,7 @@ unravel.voxel_stats package
    vstats_prep
    z_score
    z_score_cwd
+   z_artifact_check
    whole_to_LR_avg
    hemi_to_LR_avg
    vstats
