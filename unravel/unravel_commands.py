@@ -561,7 +561,7 @@ def main():
                 "module": "unravel.image_io.zarr_compress",
                 "description": "Compress .zarr or decompress .zarr.tar.gz files.",
                 "common": False,
-                "alias": "zc"
+                "alias": "zcomp"
             },
             "io_check_tif_counts": {
                 "module": "unravel.image_io.check_tif_counts",
