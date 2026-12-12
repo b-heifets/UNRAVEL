@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 r"""
-Use ``vstats_z_artifact_check`` to identify direction discordance between
+Use ``cstats_z_artifact_check`` or ``zc`` from UNRAVEL to identify direction discordance between
 within-brain z-score and raw IF group effects, and optionally refine clusters.
 
 Provide four group-average NIfTI images in the same atlas space. For the usual
@@ -59,19 +59,19 @@ Notes:
 Usage:
 ------
     # Standard cluster refinement (only -cl is needed):
-    vstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz \
+    cstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz \
         -ci saline_IF_avg.nii.gz -ti mdma_IF_avg.nii.gz \
         -cl z_cluster_index.nii.gz -o artifact_check
 
     # The above command ALSO saves whole-cluster mean-concordant maps.
 
     # Optionally discard tiny disconnected concordant pieces:
-    vstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz \
+    cstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz \
         -ci saline_IF_avg.nii.gz -ti mdma_IF_avg.nii.gz \
         -cl z_cluster_index.nii.gz -minvox 20 -relabel
 
     # Optional whole-analysis-mask direction summary (besides cluster QC):
-    vstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz \
+    cstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz \
         -ci saline_IF_avg.nii.gz -ti mdma_IF_avg.nii.gz \
         -cl z_cluster_index.nii.gz -mas hemisphere_mask.nii.gz
 """

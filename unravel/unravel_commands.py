@@ -245,12 +245,6 @@ def main():
                 "common": True,
                 "alias": "zsc"
             },
-            "vstats_z_artifact_check": {
-                "module": "unravel.voxel_stats.z_artifact_check",
-                "description": "Check for artifacts in z-scored images.",
-                "common": True,
-                "alias": "zac"
-            },
             "vstats_whole_to_avg": {
                 "module": "unravel.voxel_stats.whole_to_LR_avg",
                 "description": "Average left and right hemispheres together",
@@ -451,7 +445,13 @@ def main():
                 "description": "Reshape cluster validation data.",
                 "common": False,
                 "alias": "reshape"
-            }
+            },
+            "cstats_z_artifact_check": {
+                "module": "unravel.cluster_stats.z_artifact_check",
+                "description": "Check for artifacts in z-scored images.",
+                "common": True,
+                "alias": "zc"
+            },
         },
         "Region-wise stats": {
             "rstats": {

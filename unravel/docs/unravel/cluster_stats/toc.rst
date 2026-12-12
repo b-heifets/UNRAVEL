@@ -29,6 +29,7 @@ unravel.cluster_stats package
    clusters
    reshape
    effect_sizes/toc
+   z_artifact_check
 
 .. automodule:: unravel.cluster_stats
    :members:
