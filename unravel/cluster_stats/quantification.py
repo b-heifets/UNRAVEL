@@ -12,6 +12,11 @@ Use ``cstats_summary --descriptive`` for same-animal characterization, not valid
 Outputs: sample??/clusters/<cluster_map>/<metric>[_<tag>]_data.csv and
 quantification_manifest.json. Existing matching results are reused; -f reruns.
 
+Note:
+    - Native images must share array dimensions and orientation.
+    - NIfTI spatial headers are not used for native-space alignment checks.
+    - Physical voxel dimensions are obtained from tissue metadata (sample??/parameters/metadata.txt).
+
 Usage:
 ------
     cq -m path/cluster_index.nii.gz -s 'seg/*.nii.gz' -me label_density
@@ -53,7 +58,6 @@ def parse_args():
     opts.add_argument('-me', '--metric', help='One or more metrics. Default: cell_density', default=['cell_density'], nargs='*', choices=['cell_density', 'label_density', 'mean_in_cluster', 'mean_in_seg_in_cluster'], action=SM)
     opts.add_argument('-i', '--intensity_img', help='Sample-relative intensity path(s), optionally tag=path (e.g., raw=561 rb20=561_rb20)', nargs='*', default=None, action=SM)
     opts.add_argument('--seg-mean-tags', nargs='*', help='Only compute segmented means for these intensity tags; default: all', action=SM)
-    opts.add_argument('--array-grid', action='store_true', help='Check array shape only; use for verified aligned data with placeholder NIfTI headers')
     opts.add_argument('-ch', '--channel', help='Channel number for .czi images. Default: 0', default=0, type=int, action=SM)
     opts.add_argument('-o', '--output', help='rel_path/clusters_info.csv. Default: clusters/<cluster_index_dir>/<metric>_data.csv or <metric>_by_subregion_data.csv when --atlas_tissue is used', default=None, action=SM)
     opts.add_argument('-c', '--clusters', help='Clusters to process: all or list of clusters (e.g., 1 3 4). Default: Processes all clusters', nargs='*', default='all', action=SM)
@@ -469,7 +473,7 @@ def metric_rows(sample, ids, counts, metric, voxel_volume, tag=None):
     return pd.DataFrame(rows)
 
 
-def load_crop(path, shape, bounds, channel=0, reference=None, expected_res=None, jobs=1):
+def load_crop(path, shape, bounds, channel=0, jobs=1):
     """Read ROI bounds directly from NIfTI or TIFF stacks; other formats use existing loaders."""
     path = Path(path)
     if path.is_dir() and not str(path).endswith('.zarr'):
@@ -494,10 +498,6 @@ def load_crop(path, shape, bounds, channel=0, reference=None, expected_res=None,
         nii = nib.load(str(path))
         if nii.shape != shape:
             raise ValueError(f'{path}: shape {nii.shape} != {shape}')
-        if reference is not None and not np.allclose(nii.affine, reference, atol=1e-4, rtol=1e-5):
-            raise ValueError(f'{path}: native NIfTI affine mismatch. Check alignment; --array-grid is only for verified placeholder headers.')
-        if expected_res is not None and not np.allclose(nii.header.get_zooms()[:3], expected_res, rtol=0.01, atol=1e-6):
-            raise ValueError(f'{path}: NIfTI voxel spacing differs from tissue metadata. Check alignment; --array-grid is only for verified placeholder headers.')
         if any(b.start == b.stop for b in bounds):
             return np.empty(tuple(b.stop-b.start for b in bounds), dtype=nii.get_data_dtype())
         return np.asanyarray(nii.dataobj[bounds])
@@ -597,7 +597,6 @@ def main():
         if not xy or not z or any(not d for d in shape):
             raise ValueError(f'{sample}: invalid tissue metadata')
         voxel_volume = xy * xy * z / 1e9
-        expected_res = (xy/1000, xy/1000, z/1000)
         reg = sample / args.reg_outputs
         fixed = reg / args.fixed_reg_in
         if not fixed.exists():
@@ -621,7 +620,7 @@ def main():
         source_stamps = {tag: file_stamp(path) for tag,path in paths.items()}
         common = dict(warp=warp_key, warp_inputs=warp_inputs, ids=ids.tolist(), seg=file_stamp(seg_path) if seg_path else None,
                       atlas=file_stamp(region_path) if region_path else None, channel=args.channel, connectivity=args.connect,
-                      lut=args.info_csv_path, region_id_col=args.region_id_col, array_grid=args.array_grid)
+                      lut=args.info_csv_path, region_id_col=args.region_id_col)
         if region_path and Path(args.info_csv_path).is_file():
             common['lut_file'] = file_stamp(args.info_csv_path)
         outputs = {(m,t): resolve_path(sample,args.output) if args.output else folder/output_name(m,t,bool(region_path)) for m,t in tasks}
@@ -650,13 +649,8 @@ def main():
         bounds = tuple(slice(int(a[0]), int(a[-1])+1) if len(a) else slice(0,0) for a in present_axes)
         native = labels[bounds]
         atomic_write(folder/'outer_bounds.txt', ', '.join(f'{b.start}:{b.stop}' for b in bounds))
-        # NIfTI-to-NIfTI comparison when available; the native warp itself uses tissue voxel coordinates.
-        nifti_paths = [p for p in (seg_path, region_path, *paths.values()) if p and str(p).endswith(('.nii.gz','.nii'))]
-        ref = nib.load(str(nifti_paths[0])).affine if nifti_paths and not args.array_grid else None
-        if args.array_grid:
-            expected_res = None
-        seg = load_crop(seg_path, shape, bounds, reference=ref, expected_res=expected_res, jobs=jobs) if seg_path else None
-        atlas = load_crop(region_path, shape, bounds, reference=ref, expected_res=expected_res, jobs=jobs) if region_path else None
+        seg = load_crop(seg_path, shape, bounds, jobs=jobs) if seg_path else None
+        atlas = load_crop(region_path, shape, bounds, jobs=jobs) if region_path else None
         boxes = None
         if region_path or any(m == 'cell_density' for m,t in pending):
             boxes = [cluster_bbox(int(cid),native) for cid in ids]
@@ -697,7 +691,7 @@ def main():
         for tag,path in paths.items():
             requested=[m for m,t in pending if t==tag and m.startswith('mean_')]
             if not requested: continue
-            intensity=load_crop(path,shape,bounds,args.channel,reference=ref,expected_res=expected_res,jobs=jobs)
+            intensity=load_crop(path,shape,bounds,args.channel, jobs=jobs)
             if region_path:
                 for metric in requested: subregions(metric,tag,intensity)
             else:
