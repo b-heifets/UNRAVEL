@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-r"""Batch whole-cluster direction checks for UNRAVEL pairwise comparisons.
+r"""Use ``zcb`` (``cstats_z_artifact_check_batch``) from UNRAVEL for batch
+whole-cluster direction checks of pairwise comparisons.
 
 Run from the z-scored analysis directory, or specify the group-average
 directories explicitly when running elsewhere.
@@ -22,26 +23,23 @@ are not supported by this four-group-average-image workflow.
 Results are cached using input file metadata, options, and core implementation
 metadata. --summary-only reads existing CSVs (including legacy zc outputs)
 without running zc or loading image data. --force recomputes. The default run
-saves whole-cluster maps only; --full-maps enables all original zc outputs.
+saves whole-cluster maps only; --full-maps enables the full current zc outputs.
 A concise terminal table and extended CSV are produced, with one row per map.
 Thresholds are read from filenames, not inferred from the cluster data.
 
 Usage:
 ------
     # Check exploratory clusters across comparisons:
-    zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' \
-        -if ../vstats_IF_rb20/avg
+    zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' -if ../vstats_IF_rb20/avg
 
     # Summarize existing outputs without processing images:
     zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' --summary-only
 
     # Select a single map from a comparison's glm_stats directory:
-    zcb -cl '*_p0.001/*_rev_cluster_index.nii.gz' \
-        -z ../../avg -if ../../../vstats_IF_rb20/avg
+    zcb -cl '*_p0.001/*_rev_cluster_index.nii.gz' -z ../../avg -if ../../../vstats_IF_rb20/avg
 
     # Save voxel-wise maps as well as whole-cluster maps:
-    zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' \
-        -if ../vstats_IF_rb20/avg --full-maps
+    zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' -if ../vstats_IF_rb20/avg --full-maps
 """
 
 import csv
@@ -82,7 +80,7 @@ console = Console()
 def parse_args(argv=None):
     p = RichArgumentParser(formatter_class=SuppressMetavar, add_help=False, docstring=__doc__)
 
-    inputs = p.add_argument_group('Input arguments')
+    inputs = p.add_argument_group('Optional input arguments')
     inputs.add_argument('-cl', '--clusters', nargs='*', default=None, action=SM,
                         help=f'Cluster-map patterns or explicit paths. Default: {DEFAULT_PATTERN}')
     inputs.add_argument('-z', '--z-dir', type=Path, default=Path('avg'), action=SM,
@@ -92,13 +90,13 @@ def parse_args(argv=None):
     inputs.add_argument('--avg-pattern', default='{group}_avg.nii.gz', action=SM,
                         help='Group-average filename template containing {group}. Default: {group}_avg.nii.gz')
 
-    design = p.add_argument_group('Contrast definition')
+    design = p.add_argument_group('Optional contrast definition')
     design.add_argument('--design', choices=('ttest', 'glm'), default='ttest', action=SM,
                         help='Two-group t-test or explicitly defined pairwise GLM contrast. Default: ttest')
     design.add_argument('--contrast-map', type=Path, action=SM,
                         help='CSV of explicit pairwise GLM contrast definitions (required for --design glm).')
 
-    opts = p.add_argument_group('Processing and output options')
+    opts = p.add_argument_group('Optional processing and output arguments')
     opts.add_argument('-o', '--output', type=Path, default=Path('z_artifact_check_summary.csv'), action=SM,
                       help='Batch CSV path. Default: z_artifact_check_summary.csv')
     opts.add_argument('-ifmin', '--min-if-diff', type=float, default=0.0, action=SM,
@@ -317,8 +315,7 @@ def required_outputs(path, out, full_maps):
         files += [out / f'{name}_{c}.nii.gz' for c in CLASSES]
         files += [out / f'{n}.nii.gz' for n in (
             'analysis_domain', 'cluster_union', 'direction_concordant', 'direction_discordant',
-            'direction_uncertain', 'delta_z', 'delta_IF', 'cluster_concordant_display',
-            'cluster_discordant_QC', 'cluster_uncertain_QC')]
+            'direction_uncertain', 'delta_z', 'delta_IF')]
     return files
 
 
@@ -330,7 +327,7 @@ def run_one(path, out, groups, args, command, core_files):
     if inputs[0] == inputs[1] or inputs[2] == inputs[3]:
         raise ValueError('The two groups resolve to the same average image.')
     manifest = out / 'batch_manifest.json'
-    signature = dict(schema=1, inputs=[fingerprint(p) for p in [path, *inputs]],
+    signature = dict(schema=2, inputs=[fingerprint(p) for p in [path, *inputs]],
                      core=[fingerprint(p, hash_content=True) for p in core_files],
                      min_if_diff=args.min_if_diff, min_z_diff=args.min_z_diff,
                      full_maps=args.full_maps)

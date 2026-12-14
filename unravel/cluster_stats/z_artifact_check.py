@@ -11,6 +11,11 @@ Cluster maps must already be thresholded: either exploratory uncorrected maps
 or maps corrected across the ORIGINAL analysis mask (e.g., FDR or FWE).
 No p-values are computed and filtering does not change their inferential status.
 
+For batches of pairwise comparisons, use ``cstats_z_artifact_check_batch``
+(``zcb``). It automatically resolves group-average images and thresholds from
+cluster-map paths, saves whole-cluster maps by default, and produces a combined
+terminal table and CSV. Use --summary-only to summarize existing zc outputs.
+
 Optional ``-mas`` expands direction classification and QC to the full analysis
 mask, allowing summaries both inside and outside selected clusters. When
 both are provided, cluster voxels must be inside the analysis mask.
@@ -22,10 +27,9 @@ Outputs in -o directory:
 
 With -cl:
     cluster_union.nii.gz: binary union of all original selected clusters
-    cluster_concordant_display.nii.gz: binary concordant portion of that union
-    cluster_discordant_QC.nii.gz, cluster_uncertain_QC.nii.gz
     <stem>_concordant.nii.gz, <stem>_discordant.nii.gz,
     <stem>_uncertain.nii.gz: original cluster IDs retained
+        Binarize these labeled maps if binary cluster-specific masks are needed.
     <stem>_summary.csv: one row per original cluster, including mean-direction
         concordance and percent of voxels with discordant directions
     <stem>_cluster_mean_concordant.nii.gz: WHOLE original clusters for which
@@ -65,22 +69,22 @@ Notes:
 Usage:
 ------
     # Standard cluster refinement (only -cl is needed):
-    cstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz \
-        -ci saline_IF_avg.nii.gz -ti mdma_IF_avg.nii.gz \
-        -cl z_cluster_index.nii.gz -o artifact_check
+    cstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz -ci saline_IF_avg.nii.gz -ti mdma_IF_avg.nii.gz -cl z_cluster_index.nii.gz -o artifact_check
 
-    # The above command ALSO saves whole-cluster mean-concordant maps.
+    # Batch pairwise comparisons from the z-scored analysis directory:
+    zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' -if ../vstats_IF_rb20/avg
+
+    # Summarize existing batch or individual zc results:
+    zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' --summary-only
+
+    # The first command ALSO saves whole-cluster mean-concordant maps.
     # Add --cluster-mean-only to omit voxel-wise NIfTI outputs.
 
     # Optionally discard tiny disconnected concordant pieces:
-    cstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz \
-        -ci saline_IF_avg.nii.gz -ti mdma_IF_avg.nii.gz \
-        -cl z_cluster_index.nii.gz -minvox 20 -relabel
+    cstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz -ci saline_IF_avg.nii.gz -ti mdma_IF_avg.nii.gz -cl z_cluster_index.nii.gz -minvox 20 -relabel
 
     # Optional whole-analysis-mask direction summary (besides cluster QC):
-    cstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz \
-        -ci saline_IF_avg.nii.gz -ti mdma_IF_avg.nii.gz \
-        -cl z_cluster_index.nii.gz -mas hemisphere_mask.nii.gz
+    cstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz -ci saline_IF_avg.nii.gz -ti mdma_IF_avg.nii.gz -cl z_cluster_index.nii.gz -mas hemisphere_mask.nii.gz
 """
 
 import csv
@@ -147,6 +151,7 @@ def parse_args():
                       help='Minimum absolute raw IF group difference. Default: 0')
     opts.add_argument('-zmin', '--min_z_diff', type=float, default=0.0, action=SM,
                       help='Minimum absolute within-brain-z group difference. Default: 0')
+
     opts.add_argument('--cluster-mean-only', action='store_true',
                       help='Save whole-cluster maps and CSVs only; still calculate voxel-level QC.')
 
@@ -517,14 +522,6 @@ def main():
                                        uncertain, delta_z, delta_if, voxel_volume_mm3)
         if args.masks:
             summary_rows.append({'region': 'cluster_union', **cluster_summary})
-        if not args.cluster_mean_only:
-            for suffix, selection in (
-                ('concordant_display', concordant),
-                ('discordant_QC', discordant),
-                ('uncertain_QC', uncertain),
-            ):
-                save_img(cluster_union & selection,
-                         output / f'cluster_{suffix}.nii.gz', reference, np.uint8)
         print(f"    Cluster-union discordant: [yellow]{cluster_summary['discordant_pct']}%[/yellow] "
               f"({cluster_summary['discordant_voxels']:,}/{cluster_summary['n_voxels']:,} voxels)")
 
