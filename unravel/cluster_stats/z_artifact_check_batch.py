@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-r"""Use ``cstats_z_artifact_check_batch`` or ``zcb`` from UNRAVEL to
-batch whole-cluster direction checks for UNRAVEL pairwise comparisons.
+r"""Batch whole-cluster direction checks for UNRAVEL pairwise comparisons.
 
-Run from the z-scored analysis directory. For example:
-    zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' \
-        -if ../vstats_IF_rb20/avg
+Run from the z-scored analysis directory, or specify the group-average
+directories explicitly when running elsewhere.
 
 Use -cl with one or more quoted glob patterns or explicit paths. If -cl is
 omitted or empty, all reverse-index maps in immediate glm_stats subdirectories
@@ -27,9 +25,25 @@ without running zc or loading image data. --force recomputes. The default run
 saves whole-cluster maps only; --full-maps enables all original zc outputs.
 A concise terminal table and extended CSV are produced, with one row per map.
 Thresholds are read from filenames, not inferred from the cluster data.
+
+Usage:
+------
+    # Check exploratory clusters across comparisons:
+    zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' \
+        -if ../vstats_IF_rb20/avg
+
+    # Summarize existing outputs without processing images:
+    zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' --summary-only
+
+    # Select a single map from a comparison's glm_stats directory:
+    zcb -cl '*_p0.001/*_rev_cluster_index.nii.gz' \
+        -z ../../avg -if ../../../vstats_IF_rb20/avg
+
+    # Save voxel-wise maps as well as whole-cluster maps:
+    zcb -cl '*/glm_stats/*_p0.001/*_rev_cluster_index.nii.gz' \
+        -if ../vstats_IF_rb20/avg --full-maps
 """
 
-import argparse
 import csv
 import hashlib
 import json
@@ -45,6 +59,7 @@ from collections import Counter
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
+from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
 from unravel.core.utils import match_files
 
 DEFAULT_PATTERN = '*/glm_stats/*/*_rev_cluster_index.nii.gz'
@@ -65,23 +80,40 @@ console = Console()
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('-cl', '--clusters', nargs='*', default=None,
-                   help=f'Cluster-map patterns or explicit paths (default: {DEFAULT_PATTERN}).')
-    p.add_argument('-z', '--z-dir', type=Path, default=Path('avg'), help='Z group-average directory (default: avg).')
-    p.add_argument('-if', '--if-dir', type=Path, help='Unstandardized IF group-average directory (required for processing).')
-    p.add_argument('-o', '--output', type=Path, default=Path('z_artifact_check_summary.csv'), help='Batch CSV path.')
-    p.add_argument('--avg-pattern', default='{group}_avg.nii.gz', help='Group-average filename template containing {group}.')
-    p.add_argument('--design', choices=('ttest', 'glm'), default='ttest')
-    p.add_argument('--contrast-map', type=Path, help='CSV of explicit pairwise GLM contrast definitions.')
-    p.add_argument('-ifmin', '--min-if-diff', type=float, default=0.0)
-    p.add_argument('-zmin', '--min-z-diff', type=float, default=0.0)
-    p.add_argument('-f', '--force', action='store_true', help='Recompute even if a matching cache exists.')
-    p.add_argument('--summary-only', action='store_true', help='Read existing CSVs without processing.')
-    p.add_argument('--full-maps', action='store_true', help='Also save voxel-wise maps (default: whole-cluster maps only).')
-    p.add_argument('--zc-script', type=Path, help='Run this Python core script instead of the installed command.')
-    p.add_argument('-v', '--verbose', action='store_true', help='Show the core command and its full output.')
-    a = p.parse_args(argv)
+    p = RichArgumentParser(formatter_class=SuppressMetavar, add_help=False, docstring=__doc__)
+
+    inputs = p.add_argument_group('Input arguments')
+    inputs.add_argument('-cl', '--clusters', nargs='*', default=None, action=SM,
+                        help=f'Cluster-map patterns or explicit paths. Default: {DEFAULT_PATTERN}')
+    inputs.add_argument('-z', '--z-dir', type=Path, default=Path('avg'), action=SM,
+                        help='Z-scored group-average directory. Default: avg')
+    inputs.add_argument('-if', '--if-dir', type=Path, action=SM,
+                        help='Unstandardized IF group-average directory (required unless --summary-only).')
+    inputs.add_argument('--avg-pattern', default='{group}_avg.nii.gz', action=SM,
+                        help='Group-average filename template containing {group}. Default: {group}_avg.nii.gz')
+
+    design = p.add_argument_group('Contrast definition')
+    design.add_argument('--design', choices=('ttest', 'glm'), default='ttest', action=SM,
+                        help='Two-group t-test or explicitly defined pairwise GLM contrast. Default: ttest')
+    design.add_argument('--contrast-map', type=Path, action=SM,
+                        help='CSV of explicit pairwise GLM contrast definitions (required for --design glm).')
+
+    opts = p.add_argument_group('Processing and output options')
+    opts.add_argument('-o', '--output', type=Path, default=Path('z_artifact_check_summary.csv'), action=SM,
+                      help='Batch CSV path. Default: z_artifact_check_summary.csv')
+    opts.add_argument('-ifmin', '--min-if-diff', type=float, default=0.0, action=SM,
+                      help='Minimum absolute unstandardized IF group difference. Default: 0')
+    opts.add_argument('-zmin', '--min-z-diff', type=float, default=0.0, action=SM,
+                      help='Minimum absolute within-brain z-score group difference. Default: 0')
+    opts.add_argument('-f', '--force', action='store_true', help='Recompute even if a matching cache exists.')
+    opts.add_argument('--summary-only', action='store_true', help='Read existing CSVs without processing.')
+    opts.add_argument('--full-maps', action='store_true', help='Also save voxel-wise maps (default: whole-cluster maps only).')
+
+    general = p.add_argument_group('General arguments')
+    general.add_argument('--zc-script', type=Path, action=SM,
+                         help='Run this Python core script instead of the installed command.')
+    general.add_argument('-v', '--verbose', action='store_true', help='Show the core command and its full output.')
+    a = p.parse_args() if argv is None else p.parse_args(argv)
     if not a.summary_only and a.if_dir is None:
         p.error('-if/--if-dir is required unless --summary-only is used.')
     if a.summary_only and a.force:
