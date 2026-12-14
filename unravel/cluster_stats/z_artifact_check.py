@@ -7,11 +7,12 @@ within-brain z-score and raw IF group effects, and optionally refine clusters.
 Provide four group-average NIfTI images in the same atlas space. For the usual
 cluster-refinement workflow, only ``-cl`` is needed to define the analysis
 domain: the script binarizes the union of the supplied cluster-index maps.
-The cluster maps must already have been generated from statistics corrected
-across the ORIGINAL analysis mask (e.g., FDR or FWE). No p-values are computed.
+Cluster maps must already be thresholded: either exploratory uncorrected maps
+or maps corrected across the ORIGINAL analysis mask (e.g., FDR or FWE).
+No p-values are computed and filtering does not change their inferential status.
 
 Optional ``-mas`` expands direction classification and QC to the full analysis
-mask, allowing summaries both inside and outside significant clusters. When
+mask, allowing summaries both inside and outside selected clusters. When
 both are provided, cluster voxels must be inside the analysis mask.
 
 Outputs in -o directory:
@@ -20,7 +21,7 @@ Outputs in -o directory:
     analysis_domain.nii.gz, summary.csv
 
 With -cl:
-    cluster_union.nii.gz: binary union of all original significant clusters
+    cluster_union.nii.gz: binary union of all original selected clusters
     cluster_concordant_display.nii.gz: binary concordant portion of that union
     cluster_discordant_QC.nii.gz, cluster_uncertain_QC.nii.gz
     <stem>_concordant.nii.gz, <stem>_discordant.nii.gz,
@@ -33,6 +34,11 @@ With -cl:
         differences have opposite directions
     <stem>_cluster_mean_uncertain.nii.gz: whole original clusters with near-zero
         mean differences or invalid voxels
+
+With --cluster-mean-only (requires -cl):
+    Save only the three whole-cluster maps per input and both CSV summaries.
+    Voxel-level metrics are still calculated, but voxel-level NIfTI outputs
+    are omitted. Incompatible with connected-component refinement.
 
 Optional connected-component refinement (-cc, requires -cl):
     <stem>_<class>_refined.nii.gz: original IDs, small components removed
@@ -64,6 +70,7 @@ Usage:
         -cl z_cluster_index.nii.gz -o artifact_check
 
     # The above command ALSO saves whole-cluster mean-concordant maps.
+    # Add --cluster-mean-only to omit voxel-wise NIfTI outputs.
 
     # Optionally discard tiny disconnected concordant pieces:
     cstats_z_artifact_check -cz saline_z_avg.nii.gz -tz mdma_z_avg.nii.gz \
@@ -131,7 +138,7 @@ def parse_args():
 
     opts = parser.add_argument_group('Optional arguments')
     opts.add_argument('-cl', '--clusters', nargs='+', default=None, action=SM,
-                      help='Significant cluster-index images (required unless -mas); their union defines the default analysis domain.')
+                      help='Thresholded cluster-index images (required unless -mas); their union defines the default analysis domain.')
     opts.add_argument('-mas', '--masks', nargs='+', default=None, action=SM,
                       help='Optional full analysis-mask path(s), intersected. Enables whole-mask QC; not needed to refine clusters.')
     opts.add_argument('-o', '--output', default='z_artifact_check', action=SM,
@@ -140,6 +147,8 @@ def parse_args():
                       help='Minimum absolute raw IF group difference. Default: 0')
     opts.add_argument('-zmin', '--min_z_diff', type=float, default=0.0, action=SM,
                       help='Minimum absolute within-brain-z group difference. Default: 0')
+    opts.add_argument('--cluster-mean-only', action='store_true',
+                      help='Save whole-cluster maps and CSVs only; still calculate voxel-level QC.')
 
     comp = parser.add_argument_group('Optional connected-component refinement')
     comp.add_argument('-cc', '--components', action='store_true', default=False,
@@ -236,6 +245,7 @@ def describe_roi(roi, valid, concordant, discordant, uncertain,
         'concordant_down_z_down_IF': int(np.count_nonzero(z_down_if_down)),
         'discordant_up_z_down_IF': int(np.count_nonzero(z_up_raw_down)),
         'discordant_down_z_up_IF': int(np.count_nonzero(z_down_raw_up)),
+        'voxel_volume_mm3': voxel_volume_mm3,
         'original_volume_mm3': round(n * voxel_volume_mm3, 4),
         'concordant_volume_mm3': round(n_concordant * voxel_volume_mm3, 4),
         'discordant_volume_mm3': round(n_discordant * voxel_volume_mm3, 4),
@@ -407,7 +417,7 @@ def main():
     if args.min_component_voxels < 1 or args.min_component_mm3 < 0:
         raise ValueError('Minimum component size must be >= 1 voxel and >= 0 mm^3.')
     if not args.clusters and not args.masks:
-        raise ValueError('Provide -cl (significant cluster-index map) or -mas (analysis mask).')
+        raise ValueError('Provide -cl (thresholded cluster-index map) or -mas (analysis mask).')
 
     # Component-specific arguments implicitly enable connected-component analysis.
     do_components = (args.components or args.min_component_voxels > 1 or
@@ -415,6 +425,9 @@ def main():
                      args.connectivity != 26 or args.component_types != ['concordant'])
     if do_components and not args.clusters:
         raise ValueError('Connected-component refinement requires -cl/--clusters.')
+
+    if args.cluster_mean_only and (not args.clusters or do_components):
+        raise ValueError('--cluster-mean-only requires -cl and is incompatible with component refinement.')
 
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
@@ -429,7 +442,7 @@ def main():
             print(f'    [yellow]Warning: {label} mean is stored as integer data. '
                   'Save group-average IF as float32 to avoid rounding.[/yellow]')
 
-    # Cluster indices are already thresholded/corrected discovery maps.
+    # Cluster indices are already thresholded (exploratory or corrected).
     # Their nonzero voxels define the default domain; no -sig is needed.
     cluster_data = []
     cluster_union = np.zeros(reference.shape, dtype=bool)
@@ -463,9 +476,10 @@ def main():
     else:
         brain = cluster_union.copy()
 
-    save_img(brain, output / 'analysis_domain.nii.gz', reference, np.uint8)
-    if cluster_data:
-        save_img(cluster_union, output / 'cluster_union.nii.gz', reference, np.uint8)
+    if not args.cluster_mean_only:
+        save_img(brain, output / 'analysis_domain.nii.gz', reference, np.uint8)
+        if cluster_data:
+            save_img(cluster_union, output / 'cluster_union.nii.gz', reference, np.uint8)
 
     valid = brain & np.isfinite(cz) & np.isfinite(tz) & np.isfinite(ci) & np.isfinite(ti)
     if not np.any(valid):
@@ -482,14 +496,15 @@ def main():
     selectors = {'concordant': concordant,
                  'discordant': discordant, 'uncertain': uncertain}
 
-    for name, data in (
-        ('direction_concordant', concordant),
-        ('direction_discordant', discordant),
-        ('direction_uncertain', uncertain),
-    ):
-        save_img(data, output / f'{name}.nii.gz', reference, np.uint8)
-    save_img(np.where(valid, delta_z, 0), output / 'delta_z.nii.gz', reference, np.float32)
-    save_img(np.where(valid, delta_if, 0), output / 'delta_IF.nii.gz', reference, np.float32)
+    if not args.cluster_mean_only:
+        for name, data in (
+            ('direction_concordant', concordant),
+            ('direction_discordant', discordant),
+            ('direction_uncertain', uncertain),
+        ):
+            save_img(data, output / f'{name}.nii.gz', reference, np.uint8)
+        save_img(np.where(valid, delta_z, 0), output / 'delta_z.nii.gz', reference, np.float32)
+        save_img(np.where(valid, delta_if, 0), output / 'delta_IF.nii.gz', reference, np.float32)
 
     voxel_volume_mm3 = abs(float(np.linalg.det(reference.affine[:3, :3])))
     summary_rows = [
@@ -502,13 +517,14 @@ def main():
                                        uncertain, delta_z, delta_if, voxel_volume_mm3)
         if args.masks:
             summary_rows.append({'region': 'cluster_union', **cluster_summary})
-        for suffix, selection in (
-            ('concordant_display', concordant),
-            ('discordant_QC', discordant),
-            ('uncertain_QC', uncertain),
-        ):
-            save_img(cluster_union & selection,
-                     output / f'cluster_{suffix}.nii.gz', reference, np.uint8)
+        if not args.cluster_mean_only:
+            for suffix, selection in (
+                ('concordant_display', concordant),
+                ('discordant_QC', discordant),
+                ('uncertain_QC', uncertain),
+            ):
+                save_img(cluster_union & selection,
+                         output / f'cluster_{suffix}.nii.gz', reference, np.uint8)
         print(f"    Cluster-union discordant: [yellow]{cluster_summary['discordant_pct']}%[/yellow] "
               f"({cluster_summary['discordant_voxels']:,}/{cluster_summary['n_voxels']:,} voxels)")
 
@@ -517,16 +533,17 @@ def main():
         whole_summary = summary_rows[0]
         print(f"    Whole-mask discordant: [yellow]{whole_summary['discordant_pct']}%[/yellow] "
               f"({whole_summary['discordant_voxels']:,}/{whole_summary['n_voxels']:,} voxels)")
-    print('    [yellow]Direction-filtered maps are descriptive subsets of the original '
-          'corrected discoveries; no FDR/FWE correction is recalculated.[/yellow]')
+    print('    [yellow]Direction filtering is descriptive; it does not change the '
+          'original threshold or establish statistical significance.[/yellow]')
 
     if cluster_data:
         for path, stem, labels in cluster_data:
             region = labels != 0
 
-            for name, selector in selectors.items():
-                save_img(np.where(selector, labels, 0),
-                         output / f'{stem}_{name}.nii.gz', reference, np.int32)
+            if not args.cluster_mean_only:
+                for name, selector in selectors.items():
+                    save_img(np.where(selector, labels, 0),
+                             output / f'{stem}_{name}.nii.gz', reference, np.int32)
 
             rows = []
             for label in np.unique(labels[region]):
@@ -556,8 +573,9 @@ def main():
             print(f'    {stem}: whole-cluster mean direction: '
                   f'{n_mean_con} concordant, {n_mean_dis} discordant, '
                   f'{n_mean_unc} uncertain')
-            overall_cluster = describe_roi(region, valid, concordant, discordant,
-                                           uncertain, delta_z, delta_if, voxel_volume_mm3)
+            overall_cluster = (cluster_summary if len(cluster_data) == 1 else
+                               describe_roi(region, valid, concordant, discordant,
+                                            uncertain, delta_z, delta_if, voxel_volume_mm3))
             print(f"    {stem}: {len(rows)} clusters, "
                   f"[yellow]{overall_cluster['discordant_pct']}%[/yellow] "
                   'of cluster volume direction-discordant')
