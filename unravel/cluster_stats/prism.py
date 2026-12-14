@@ -100,7 +100,8 @@ def pool_sample_rows(dfs, metric_name, value_col, support_col, aggregation_metho
             support_sum = g[support_col].sum()
             if support_sum == 0 or pd.isna(support_sum):
                 return np.nan
-            return np.average(g[value_col], weights=g[support_col])
+            positive = g[support_col] > 0
+            return np.average(g.loc[positive, value_col], weights=g.loc[positive, support_col]) if positive.any() else np.nan
 
         pooled = (
             combined.groupby(['sample', 'cluster_ID'])
@@ -379,6 +380,8 @@ def main():
 
     if density_like_summary_df is not None and support_summary_df_sum is not None and cluster_volume_summary_df_sum is not None:
         density_like_summary_df_sum = support_summary_df_sum / cluster_volume_summary_df_sum
+        if metric_name == 'label_density':
+            density_like_summary_df_sum *= 100
         multi_index = support_summary_df.columns
         density_like_summary_df_sum.index = multi_index
         density_like_summary_df_sum = density_like_summary_df_sum.drop('cluster_ID').reset_index().T

@@ -11,7 +11,7 @@ Inputs:
     - Optional `*`cluster_info.txt in the parent dir (made by ``cstats_fdr`` and copied by ``cstats_org_data``).
 
 Outputs:
-    - A color-coded xlsx table summarizing the top regions and their volumes for each cluster.
+    - A color-coded xlsx table summarizing the top regions and their atlas-assigned volumes for each cluster.
     - A hierarchically sorted CSV with regional volumes for each cluster.
 
 Sorting by hierarchy and volume:
@@ -27,6 +27,7 @@ Maintain Grouping Order:
    - As we move to deeper depth levels, maintain the grouping and ordering established in previous steps (only adjusting the order within groups based on the new depth's aggregate volumes).
 
 Note: 
+    - Volume and percentages refer to regions represented in the atlas hierarchy, not unlabeled voxels.
     - CCFv3-2020_info.csv is in UNRAVEL/unravel/core/csvs/
     - It has columns: structure_id_path,very_general_region,collapsed_region_name,abbreviation,collapsed_region,other_abbreviation,other_abbreviation_defined,layer,sunburst
     - Alternatively, use CCFv3-2017_info.csv or provide a custom CSV with the same columns.
@@ -64,6 +65,7 @@ def parse_args():
     reqs.add_argument('-i', '-ci', '--cluster_index', help='Labeled cluster-index NIfTI image used to calculate CoGs.', required=True, action=SM)
 
     opts = parser.add_argument_group('Optional args')
+    opts.add_argument('--quantified', action='store_true', help='Use quantified rather than valid cluster output names')
     opts.add_argument('-vcd', '--val_clusters_dir', help='Path to the valid_clusters dir output from unravel.cluster_stats.index (else cwd)', action=SM)
     opts.add_argument('-t', '--top_regions', help='Number of top regions to output. Default: 4', default=4, type=int, action=SM)
     opts.add_argument('-pv', '--percent_vol', help='Percentage of the total volume the top regions must comprise [after collapsing]. Default: 0.8', default=0.8, type=float, action=SM)
@@ -83,57 +85,25 @@ def parse_args():
 # TODO: CA3slm is not filled with the color of the region.
 # TODO: Getting CoGs from nii_CoGs() takes more time (nii loading). Maybe ci could generate the table to reduce redudant loading and save about 10s per run.
 
-def can_collapse(df, depth_col):
-    """
-    Determine if regions in the specified depth column can be collapsed.
-    Returns a DataFrame with regions that can be collapsed based on volume and count criteria.
-    """
-    volume_column = 'Volume_(mm^3)'
-
-    # Group by the parent region and aggregate both volume and count (.e.g, if a parent has 3 children, the count is 3)
-    subregion_aggregates = df.groupby(depth_col).agg({volume_column: ['sum', 'count']})
-    subregion_aggregates.columns = ['Volume_Sum', 'Count']
-
-    # Adjust the condition to check for both a volume threshold and a minimum count of subregions
-    pooling_potential = subregion_aggregates[(subregion_aggregates['Volume_Sum'] > 0) & (subregion_aggregates['Count'] > 1)]
-
-    return pooling_potential # DataFrame with regions that can be collapsed based on volume and count criteria (Depth_*, Volume_Sum, Count)
-
 def collapse_hierarchy(df, verbose=False):
-    volume_column = 'Volume_(mm^3)'
-    depth_columns = [col for col in df.columns if 'Depth' in col]
-
-    for depth_level in reversed(range(len(depth_columns))):
-        depth_col = depth_columns[depth_level]
-        if depth_level == 0: break  # Stop if we're at the top level
-
-        # Identify regions that can be collapsed into their parent
-        collapsible_regions = can_collapse(df, depth_col)
-
-        # If collapsible_regions is not empty, proceed with collapsing
-        if not collapsible_regions.empty:
-            
-            # For each collapsible region name, get the name and the aggregate volume
-            for region, row in collapsible_regions.iterrows():
-
-                aggregated_volume = row['Volume_Sum']
-
-                # Collapse rows containing the region name and set the volume to the aggregate volume
-                df.loc[df[depth_col] == region, volume_column] = aggregated_volume
-
-                # Set the child region name to NaN in the depth column using the depth level
-                child_depth_col = depth_columns[depth_level + 1] 
-                df.loc[df[depth_col] == region, child_depth_col] = np.nan    
-
-                # Also set any subsequent depth columns to NaN
-                for subsequent_depth_col in depth_columns[depth_level + 2:]:
-                    df.loc[df[depth_col] == region, subsequent_depth_col] = np.nan
-               
-
-                # Remove duplicate rows for the collapsed region
-                df = df.drop_duplicates()
-
-            return df
+    """Collapse sibling paths one depth at a time, conserving volume."""
+    volume = 'Volume_(mm^3)'
+    depths = [col for col in df if col.startswith('Depth_')]
+    for level in range(len(depths) - 2, -1, -1):
+        parents = depths[:level + 1]
+        rows = df[df[depths[level]].notna()]
+        groups = [g for _, g in rows.groupby(parents, sort=False, dropna=False) if len(g) > 1]
+        if not groups:
+            continue
+        collapsed = []
+        for group in groups:
+            row = group.iloc[0].copy()
+            row[volume] = group[volume].sum()
+            row[depths[level + 1:]] = np.nan
+            collapsed.append(row)
+        keep = df.drop(index=[i for g in groups for i in g.index])
+        return pd.concat([keep, pd.DataFrame(collapsed)], ignore_index=True)
+    return df
 
 
 def calculate_top_regions(df, top_n, percent_vol_threshold, verbose=False):
@@ -170,8 +140,13 @@ def get_top_regions_and_percent_vols(sunburst_csv_path, top_regions, percent_vol
 
     # Check if the DataFrame is empty print a message and return
     if df.empty:
-        print(f'\n{sunburst_csv_path} is empty. Exiting...')
-        import sys ; sys.exit()
+        print(f'    No atlas-labeled regions in {sunburst_csv_path.name}.')
+        return [], 0.0
+
+    if not np.isfinite(df['Volume_(mm^3)']).all() or (df['Volume_(mm^3)'] < 0).any():
+        raise ValueError(f'Invalid regional volumes: {sunburst_csv_path}')
+    if df['Volume_(mm^3)'].sum() <= 0:
+        return [], 0.0
 
     # Sort the DataFrame by hierarchy and volume
     df_sorted = sunburst_sort(df)
@@ -185,47 +160,30 @@ def get_top_regions_and_percent_vols(sunburst_csv_path, top_regions, percent_vol
         sorted_csv_name = sunburst_csv_path.stem + '_sorted.csv'
     df_sorted.to_csv(sorted_parent_path / sorted_csv_name, index=False)
 
-    # Attempt to calculate top regions, collapsing as necessary
-    criteria_met = False
-    while not criteria_met:
-        top_regions_df = calculate_top_regions(df_sorted, top_regions, percent_vol, verbose)
-
-        if top_regions_df is not None and not top_regions_df.empty: # If top regions are found
-            criteria_met = True
-
-            # If a top region contributes to less than 1% of the total volume, remove it
-            total_volume = df_sorted['Volume_(mm^3)'].sum()
-            top_regions_df = top_regions_df[top_regions_df['Volume_(mm^3)'] / total_volume > 0.01]
-
-            # Initialize lists to hold the top region names and their aggregate volumes
-            top_region_names_and_percent_vols = []
-
-            # For each top region, get the region name and the aggregate volume
-            for i, row in top_regions_df.iterrows():
-
-                # Get the highest depth region name that is not NaN
-                row_wo_volume = row[:10]
-                region_name = row_wo_volume[::-1].dropna().iloc[0]
-
-                # Calculate the percentage of the total volume the top regions represent
-                aggregate_volume = row['Volume_(mm^3)']
-                percent_vol = round(aggregate_volume / total_volume * 100)
-
-                # Append the region name and the percentage volume to the list
-                top_region_names_and_percent_vols.append(f'{region_name} ({percent_vol}%)')
-
-            # Save the top regions DataFrame to a new CSV file
-            top_regions_parent_path = sunburst_csv_path.parent / '_top_regions_for_each_cluster'
-            top_regions_parent_path.mkdir(parents=True, exist_ok=True)
-            top_regions_csv_name = str(sunburst_csv_path.name).replace('sunburst.csv', 'sunburst_top_regions.csv')
-            top_regions_df.to_csv(top_regions_parent_path / top_regions_csv_name, index=False)
-        else:
-            # Attempt to collapse the hierarchy further
-            df_sorted = collapse_hierarchy(df_sorted, verbose)
-            if df_sorted.empty:
-                break  # Exit if no further collapsing is possible
-
-    return top_region_names_and_percent_vols, total_volume
+    # Collapse until the requested coverage is reached or no further collapse is possible.
+    while True:
+        top = calculate_top_regions(df_sorted, top_regions, percent_vol, verbose)
+        if top is not None and not top.empty:
+            break
+        collapsed = collapse_hierarchy(df_sorted.copy(), verbose)
+        if collapsed is None or collapsed.empty or collapsed.equals(df_sorted):
+            top = df_sorted.nlargest(top_regions, 'Volume_(mm^3)')
+            print(f'    [yellow]{sunburst_csv_path.name}: top regions do not reach requested coverage.[/yellow]')
+            break
+        df_sorted = collapsed
+    total_volume = df_sorted['Volume_(mm^3)'].sum()
+    if total_volume <= 0:
+        return [], 0.0
+    top = top[top['Volume_(mm^3)'] / total_volume > 0.01]
+    regions = []
+    for _, row in top.iterrows():
+        region = row[[c for c in df_sorted if c.startswith('Depth_')]].dropna().iloc[-1]
+        percent = round(row['Volume_(mm^3)'] / total_volume * 100)
+        regions.append(f'{region} ({percent}%)')
+    folder = sunburst_csv_path.parent / '_top_regions_for_each_cluster'
+    folder.mkdir(parents=True, exist_ok=True)
+    top.to_csv(folder / sunburst_csv_path.name.replace('sunburst.csv', 'sunburst_top_regions.csv'), index=False)
+    return regions, total_volume
 
 # Function to create fill color based on the volume
 def get_fill_color(value, max_value):
@@ -233,7 +191,7 @@ def get_fill_color(value, max_value):
     # Adding 1 to the value to avoid log(0), and another 1 to max_value to ensure the max_value maps to 1 after log transform
     log_transformed_value = math.log10(value + 1)  
     log_transformed_max = math.log10(max_value + 1)
-    normalized_value = log_transformed_value / log_transformed_max
+    normalized_value = log_transformed_value / log_transformed_max if log_transformed_max else 0
     
     # Convert to a scale of 0-255 (for RGB values)
     rgb_value = int(normalized_value * 255)
@@ -265,6 +223,8 @@ def nii_CoGs(cluster_index_nii_path):
 def main():
     install()
     args = parse_args()
+    if args.top_regions < 1 or not 0 < args.percent_vol <= 1:
+        raise ValueError('Use top_regions >= 1 and percent_vol in (0, 1].')
     Configuration.verbose = args.verbose
     verbose_start_msg()
 
@@ -319,7 +279,7 @@ def main():
         top_regions_and_percent_vols, cluster_volume = get_top_regions_and_percent_vols(cluster_sunburst_csv, args.top_regions, args.percent_vol, args.verbose)
 
         # Get the top region
-        top_region = top_regions_and_percent_vols[0].split(' ')[0]
+        top_region = top_regions_and_percent_vols[0].split(' ')[0] if top_regions_and_percent_vols else ''
 
         # Lookup the general_regio and structure_id_path in the DataFrame using the abbreviation for the top region
         general_region = ccfv3_info_df.loc[ccfv3_info_df['abbreviation'] == top_region, 'general_region'].values
@@ -510,7 +470,8 @@ def main():
         cell.alignment = Alignment(horizontal='center', vertical='center')
     
     # Save the workbook to a file
-    excel_file_path = valid_clusters_dir / f'{valid_clusters_dir.parent.name}_valid_clusters_table.xlsx'
+    prefix = "quantified_clusters" if args.quantified else "valid_clusters"
+    excel_file_path = valid_clusters_dir / f'{valid_clusters_dir.parent.name}_{prefix}_table.xlsx'
     wb.save(excel_file_path)
     print(f"Excel file saved at {excel_file_path}")
     print(f"\nBrighter cell fills in the 'Volume' column represent larger volumes (log(10) scaled and normalized to the max volume).")
@@ -518,7 +479,8 @@ def main():
     # Get the anatomically sorted list of cluster IDs and save it to a .txt file
     valid_cluster_ids = top_regions_and_percent_vols_df['Cluster'].tolist()
     valid_cluster_ids_str = ' '.join(map(str, valid_cluster_ids)) + '\n'
-    with open(valid_clusters_dir / 'valid_cluster_IDs_sorted_by_anatomy.txt', 'w') as f:
+    ids_name = 'quantified_cluster_IDs_sorted_by_anatomy.txt' if args.quantified else 'valid_cluster_IDs_sorted_by_anatomy.txt'
+    with open(valid_clusters_dir / ids_name, 'w') as f:
         f.write(valid_cluster_ids_str)
 
     verbose_end_msg()

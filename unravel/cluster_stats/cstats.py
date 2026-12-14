@@ -81,7 +81,7 @@ def parse_args():
     opts.add_argument('-dp', '--dir_pattern', help='Glob pattern(s) for subdirectories to process when the current directory does not have input CSVs. Default: *', default='*', nargs='*', action=SM)
     opts.add_argument('-hg', '--higher_group', help='Optional. Expected higher-mean group. If omitted, validation is non-directional. For >2 groups, clusters are valid if this group is higher in ≥1 significant comparison.', default=None, action=SM)
     opts.add_argument('-cp', '--condition_prefixes', help='Condition prefixes to group data (e.g., see info for examples)',  nargs='*', default=None, action=SM)
-    opts.add_argument('-alt', "--alternate", help="Number of tails and direction ('two-sided' \[default], 'less' [group1 < group2], or 'greater')", default='two-sided', action=SM)
+    opts.add_argument('-alt', "--alternate", help="Number of tails and direction ('two-sided' (default), 'less' [group1 < group2], or 'greater')", default='two-sided', action=SM)
     opts.add_argument('-pvt', '--p_val_txt', help='Name of the file w/ the corrected p value thresh (e.g., from cstats_fdr). Default: p_value_threshold.txt', default='p_value_threshold.txt', action=SM)
 
     general = parser.add_argument_group('General arguments')
@@ -215,6 +215,8 @@ def pool_sample_metric(sample_df, metric_name, aggregation_method):
 
     # If both sides are present, pool them
     if sides_present == {'LH', 'RH'}:
+        if len(sample_df) != 2:
+            raise ValueError('Expected exactly one LH and one RH row per sample and cluster.')
         support_sum = sample_df['support'].sum()
         cluster_volume_sum = sample_df['cluster_volume'].sum() if 'cluster_volume' in sample_df.columns else np.nan
 
@@ -230,7 +232,8 @@ def pool_sample_metric(sample_df, metric_name, aggregation_method):
             if support_sum == 0 or pd.isna(support_sum):
                 pooled_value = np.nan
             else:
-                pooled_value = np.average(sample_df['value'], weights=sample_df['support'])
+                positive = sample_df['support'] > 0
+                pooled_value = np.average(sample_df.loc[positive, 'value'], weights=sample_df.loc[positive, 'support']) if positive.any() else np.nan
 
         else:
             raise ValueError(

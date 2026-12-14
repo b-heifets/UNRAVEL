@@ -43,6 +43,7 @@ Usage for region means within clusters:
 """
 
 import csv
+import json
 import nibabel as nib
 import numpy as np
 import pandas as pd
@@ -51,7 +52,6 @@ from rich.traceback import install
 
 from unravel.core.config import Configuration
 from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
-from unravel.core.img_io import load_3D_img
 from unravel.core.utils import log_command, match_files, verbose_start_msg, verbose_end_msg
 
 
@@ -166,12 +166,14 @@ def calculate_mean_intensity(img, valid_mask, keys, counts, keep, key_base=None)
     """Calculate mean IF intensity for precomputed cluster or cluster-region labels."""
 
     img_vals = img[valid_mask].ravel()
-    sums = np.bincount(keys, weights=img_vals, minlength=len(counts))
+    finite = np.isfinite(img_vals)
+    sums = np.bincount(keys[finite], weights=img_vals[finite], minlength=len(counts))
+    counts = np.bincount(keys[finite], minlength=len(counts))
 
     rows = []
     for key in np.flatnonzero(keep):
         n_voxels = int(counts[key])
-        mean_intensity = float(sums[key] / n_voxels)
+        mean_intensity = float(sums[key] / n_voxels) if n_voxels else np.nan
 
         if key_base is None:
             rows.append({
@@ -316,14 +318,20 @@ def main():
     Configuration.verbose = args.verbose
     verbose_start_msg()
 
-    cluster_index_img = load_3D_img(args.input, verbose=args.verbose)
+    cluster_nii = nib.load(str(args.input))
+    cluster_index_img = np.asanyarray(cluster_nii.dataobj)
+    if cluster_index_img.ndim != 3:
+        raise ValueError("The cluster index must be 3D.")
 
     if not np.issubdtype(cluster_index_img.dtype, np.integer):
         raise ValueError("The cluster index must be an integer image.")
 
     atlas_img = None
     if args.atlas:
-        atlas_img = load_3D_img(args.atlas, verbose=args.verbose)
+        atlas_nii = nib.load(str(args.atlas))
+        if not np.allclose(atlas_nii.affine, cluster_nii.affine, rtol=1e-5, atol=1e-4):
+            raise ValueError("Atlas and cluster index affines differ.")
+        atlas_img = np.asanyarray(atlas_nii.dataobj)
 
         if not np.issubdtype(atlas_img.dtype, np.integer):
             raise ValueError("The atlas must be an integer label image.")
@@ -354,14 +362,24 @@ def main():
         else:
             print(f"\nProcessing {n_labels} clusters.\n")
 
-    files = match_files(args.input_pattern)
+    files = list(dict.fromkeys(Path(p).resolve() for p in match_files(args.input_pattern)))
+    files = [p for p in files if str(p).endswith('.nii.gz')]
+    names = [p.name for p in files]
+    if not files or len(set(names)) != len(names):
+        raise ValueError('Expected NIfTI inputs with unique basenames.')
+    excluded = {Path(args.input).resolve()} | ({Path(args.atlas).resolve()} if args.atlas else set())
+    files = [p for p in files if p not in excluded]
+    if not files:
+        raise ValueError('No intensity images after excluding the cluster map and atlas.')
 
     for file in files:
         if not str(file).endswith(".nii.gz"):
             continue
 
         nii = nib.load(file)
-        img = np.asanyarray(nii.dataobj, dtype=nii.header.get_data_dtype()).squeeze()
+        img = np.asanyarray(nii.dataobj)
+        if not np.allclose(nii.affine, cluster_nii.affine, rtol=1e-5, atol=1e-4):
+            raise ValueError(f"{file} affine differs from the cluster index.")
 
         if img.shape != cluster_index_img.shape:
             raise ValueError(f"{file} does not have the same shape as the cluster index.")
@@ -384,6 +402,15 @@ def main():
         condition, sample = condition_sample_from_filename(file)
         write_rows_to_csv(rows, output, condition, sample)
 
+    # Preserve source identity for downstream descriptive summaries.
+    def stamp(p):
+        p = Path(p).resolve()
+        return [str(p), p.stat().st_size, p.stat().st_mtime_ns]
+    (output_folder / 'mean_IF_manifest.json').write_text(json.dumps({
+        'cluster_map': stamp(args.input), 'atlas': stamp(args.atlas) if args.atlas else None,
+        'images': [stamp(p) for p in files],
+        'outputs': [stamp(output_folder / p.name.replace('.nii.gz', '.csv')) for p in files],
+        'clusters': args.clusters, 'regions': args.regions}, indent=2))
     if args.atlas:
         print(f"CSVs with cluster-region mean IF intensities output to ./{output_folder}/")
     else:

@@ -58,6 +58,8 @@ def parse_args():
     opts_coloring.add_argument('-sa', '--split_atlas', help='path/split_atlas.nii.gz. Default: atlas/atlas_CCFv3_2020_30um_split.nii.gz', default='atlas/atlas_CCFv3_2020_30um_split.nii.gz', action=SM)
     opts_coloring.add_argument('-csv', '--csv_path', help='CSV name or path/name.csv. Default: CCFv3-2020_regional_summary.csv', default='CCFv3-2020_regional_summary.csv', action=SM)
 
+    opts_coloring.add_argument('-f', '--force', action='store_true', help='Regenerate existing model and LUT')
+
     general = parser.add_argument_group('General arguments')
     general.add_argument('-v', '--verbose', help='Increase verbosity. Default: False', action='store_true', default=False)
 
@@ -80,29 +82,28 @@ def main():
         
     txt_output = args.input.replace('.nii.gz', '_rgba.txt')
 
-    if Path(output).exists() and Path(txt_output).exists():
+    if Path(output).exists() and Path(txt_output).exists() and not args.force:
         print(f'{output} and {Path(txt_output).name} exist. Skipping.')
         return
         
 
     # Load the input NIFTI file
     nii = nib.load(args.input)
-    img = np.asanyarray(nii.dataobj, dtype=nii.header.get_data_dtype()).squeeze()
+    img = np.asanyarray(nii.dataobj) > 0
 
     # Make a bilateral version of the cluster index
     if args.mirror:
-        mirror_img = mirror(img, axis=args.axis, shift=args.shift)
+        mirror_img = mirror(img.astype(np.uint8), axis=args.axis, shift=args.shift)
 
         # Combine original and mirrored images
-        img = img + mirror_img
-
-    # Binarize
-    img[img > 0] = 1
+        img = img | (mirror_img > 0)
 
     # Multiply by atlas to apply region IDs to the cluster index
     atlas_nii = nib.load(args.split_atlas)
-    atlas_img = np.asanyarray(atlas_nii.dataobj, dtype=atlas_nii.header.get_data_dtype()).squeeze()
-    final_data = img * atlas_img
+    atlas_img = np.asanyarray(atlas_nii.dataobj)
+    if img.shape != atlas_img.shape or not np.allclose(nii.affine, atlas_nii.affine, rtol=1e-5, atol=1e-4):
+        raise ValueError('Cluster map and split atlas grids differ.')
+    final_data = np.where(img, atlas_img, 0)
 
     # Save the bilateral version of the cluster index with ABA colors
     nib.save(nib.Nifti1Image(final_data, atlas_nii.affine, atlas_nii.header), output)

@@ -314,11 +314,11 @@ def main():
                 "common": True,
                 "alias": "mirror_ci"
             },
-            "cstats_validation": {
-                "module": "unravel.cluster_stats.validation",
-                "description": "Validate clusters w/ cell/label density measurements.",
+            "cstats_quantification": {
+                "module": "unravel.cluster_stats.quantification",
+                "description": "Quantify clusters w/ cell/label density measurements.",
                 "common": True,
-                "alias": "cv"
+                "alias": "cq, cv, or cstats_validation",
             },
             "cstats_summary_config": {
                 "module": "unravel.cluster_stats.summary_config",

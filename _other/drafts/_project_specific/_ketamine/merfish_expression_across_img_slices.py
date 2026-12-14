@@ -23,7 +23,7 @@ from pathlib import Path
 from rich import print
 from rich.traceback import install
 
-from unravel.cluster_stats.validation import cluster_bbox
+from unravel.cluster_stats.quantification import cluster_bbox
 from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
 from unravel.core.img_io import load_nii
 from unravel.core.utils import log_command

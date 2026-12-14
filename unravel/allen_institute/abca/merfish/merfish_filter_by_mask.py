@@ -39,7 +39,7 @@ from rich.live import Live
 from rich.traceback import install
 
 import unravel.allen_institute.abca.merfish.merfish as mf
-from unravel.cluster_stats.validation import cluster_bbox
+from unravel.cluster_stats.quantification import cluster_bbox
 from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
 from unravel.core.config import Configuration 
 from unravel.core.utils import get_stem, initialize_progress_bar, log_command, match_files, verbose_start_msg, verbose_end_msg, print_func_name_args_times

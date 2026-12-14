@@ -169,7 +169,7 @@ def format_argparse_help(help_text):
     # Initialize the final formatted text
     final_text = Text()
 
-    current_style = None
+    current_style = "bright_blue"
 
     for line in lines:
         # Skip unwanted lines
@@ -186,6 +186,9 @@ def format_argparse_help(help_text):
         elif line.strip().startswith("General"):
             current_style = "green"
             styled_line = Text(line, style="bold green")
+        elif line and not line[0].isspace() and line.endswith(":"):
+            current_style = "bright_blue"
+            styled_line = Text(line, style="bold bright_blue")
         elif "Default:" in line:
             # Apply grey50 style to lines with "Default:"
             line = re.sub(flag_pattern, fr"[{current_style}]\1[/]", line)

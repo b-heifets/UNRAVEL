@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 """
-Use ``cstats_index`` (``ci``) from UNRAVEL to create a cluster index with valid clusters from a given NIfTI image.
+Use ``cstats_index`` (``ci``) from UNRAVEL to create an index of selected clusters (all by default) from a given NIfTI image.
 
 Outputs:
     - path/valid_clusters/rev_cluster_index_valid_clusters.nii.gz
@@ -13,7 +13,7 @@ Note:
 
 Usage
 -----
-    cstats_index -i path/rev_cluster_index.nii.gz -ids 1 2 3 [-a atlas/atlas_CCFv3_2020_30um.nii.gz] [-vcd valid_clusters_dir] [-rgb] [-scsv sunburst_IDPath_Abbrv.csv] [-in CCFv3-2020_info.csv] [-v]
+    cstats_index -i path/rev_cluster_index.nii.gz [-ids 1 2 3] [-a atlas/atlas_CCFv3_2020_30um.nii.gz] [-vcd valid_clusters_dir] [-rgb] [-scsv sunburst_IDPath_Abbrv.csv] [-in CCFv3-2020_info.csv] [-v]
 """
 
 from pathlib import Path
@@ -34,9 +34,11 @@ def parse_args():
 
     reqs = parser.add_argument_group('Required arguments')
     reqs.add_argument('-i', '--cluster_idx', help='Path to the reverse cluster index NIfTI file.', required=True, action=SM)
-    reqs.add_argument('-ids', '--valid_cluster_ids', help='Space-separated list of valid cluster IDs.', nargs='*', type=int, required=True, action=SM)
 
     opts = parser.add_argument_group('Optional args')
+    opts.add_argument('-ids', '--valid_cluster_ids', help='Cluster IDs to include. Default: all nonzero IDs', nargs='*', type=int, action=SM)
+    opts.add_argument('--quantified', action='store_true', help='Use quantified rather than valid cluster output names')
+    opts.add_argument('-f', '--force', action='store_true', help='Regenerate existing index and sunburst outputs')
     opts.add_argument('-vcd', '--valid_clusters_dir', help='path/name_of_the_output_directory. Default: valid_clusters', default='_valid_clusters', action=SM)
     opts.add_argument('-a', '--atlas', help='path/atlas.nii.gz. Default: atlas/atlas_CCFv3_2020_30um.nii.gz', default='atlas/atlas_CCFv3_2020_30um.nii.gz', action=SM)
     opts.add_argument('-rgb', '--output_rgb_lut', help='Output sunburst_RGBs.csv if flag provided (for Allen brain atlas coloring)', action='store_true')
@@ -80,25 +82,41 @@ def main():
     output_dir = Path(args.valid_clusters_dir)
     output_dir.mkdir(exist_ok=True, parents=True)
     output_image_path = output_dir / str(Path(args.cluster_idx).name).replace('.nii.gz', f'_{output_dir.name}.nii.gz')
-    if output_image_path.exists():
+    if output_image_path.exists() and not args.force:
         print(f"\n    {output_image_path.name} already exists. Skipping.")
         return
 
     # Load the cluster index and set the data type
     nii = nib.load(args.cluster_idx)
-    img = np.asanyarray(nii.dataobj, dtype=nii.header.get_data_dtype()).squeeze()
+    img = np.asanyarray(nii.dataobj)
+    if img.ndim != 3 or not np.isfinite(img).all() or np.any(img < 0) or np.any(img != np.floor(img)):
+        raise ValueError('Cluster map must contain nonnegative integer labels in 3D.')
+    ids = np.unique(img).astype(int)
+    ids = ids[ids > 0]
+    args.valid_cluster_ids = list(ids) if args.valid_cluster_ids is None else list(dict.fromkeys(args.valid_cluster_ids))
+    if not args.valid_cluster_ids or not set(args.valid_cluster_ids) <= set(ids):
+        raise ValueError('No selected clusters or requested IDs absent from map.')
     max_cluster_id = int(img.max())
-    data_type = np.uint16 if max_cluster_id >= 256 else np.uint8
+    if max_cluster_id > np.iinfo(np.uint32).max:
+        raise ValueError('Cluster IDs exceed uint32.')
+    data_type = np.uint8 if max_cluster_id <= 255 else np.uint16 if max_cluster_id <= 65535 else np.uint32
     img = img.astype(data_type)
     
     # Load the atlas and get the resolution in microns
     atlas_nii = nib.load(args.atlas)
-    atlas = np.asanyarray(atlas_nii.dataobj, dtype=atlas_nii.header.get_data_dtype()).squeeze()
+    atlas = np.asanyarray(atlas_nii.dataobj)
+    if atlas.shape != img.shape or not np.allclose(atlas_nii.affine, nii.affine, rtol=1e-5, atol=1e-4):
+        raise ValueError('Cluster map and atlas grids differ.')
     atlas_res = atlas_nii.header.get_zooms() # (x, y, z) in mm
-    xyz_res_in_um = atlas_res[0] * 1000
+    xyz_res_in_um = np.asarray(atlas_res[:3]) * 1000
     
-    # Write valid cluster indices to a file
-    with open(output_dir / 'valid_clusters.txt', 'w') as file:
+    if args.force:
+        for file in output_dir.glob('cluster_*_sunburst.csv'):
+            file.unlink()
+
+    # Write selected cluster indices to a file
+    prefix = 'quantified_clusters' if args.quantified else 'valid_clusters'
+    with open(output_dir / f'{prefix}.txt', 'w') as file:
         file.write(' '.join(map(str, args.valid_cluster_ids)))
     
     # Generate the valid cluster index
@@ -108,15 +126,17 @@ def main():
     
     # Parallel processing of sunburst plots
     with ThreadPoolExecutor() as executor:
-        futures = [executor.submit(generate_sunburst, cluster, img, atlas, xyz_res_in_um, data_type, output_dir, args.sunburst_csv, args.info, args.output_rgb_lut) for cluster in args.valid_cluster_ids]
+        futures = [executor.submit(generate_sunburst, cluster, img, atlas, xyz_res_in_um, data_type, output_dir, args.sunburst_csv, args.info, False) for cluster in args.valid_cluster_ids]
         for future in futures:
             future.result()  # Wait for all threads to complete
 
     print(f'    Saved valid cluster index: {output_image_path}')
-    nib.save(nib.Nifti1Image(valid_cluster_index, nii.affine, nii.header), output_image_path)
+    header = nii.header.copy()
+    header.set_data_dtype(data_type)
+    nib.save(nib.Nifti1Image(valid_cluster_index, nii.affine, header), output_image_path)
     
     # Generate the sunburst plot for the valid cluster index
-    sunburst_df = sunburst(valid_cluster_index, atlas, xyz_res_in_um, output_dir / 'valid_clusters_sunburst.csv', args.sunburst_csv, args.info, args.output_rgb_lut)
+    sunburst_df = sunburst(valid_cluster_index, atlas, xyz_res_in_um, output_dir / f'{prefix}_sunburst.csv', args.sunburst_csv, args.info, args.output_rgb_lut)
 
     print(sunburst_df)
 

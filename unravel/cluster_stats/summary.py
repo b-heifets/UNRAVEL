@@ -1,60 +1,21 @@
 #!/usr/bin/env python3
 
-""" 
-Use ``cstats_summary`` (``css``) from UNRAVEL to aggregate and analyze cluster validation data from ``cstats_validation``.
+"""
+Use ``cstats_summary`` (``css``) to summarize cluster quantification.
 
-Prereqs:
-    - ``cstats_validation`` (skip hemispheres that should be excluded or remove corresponding dirs in sample??/clusters/)
-    - The name of the rev_cluster_index file should relate to the name of the cluster validation directory.
-    - cluster_index_dir = Path(args.moving_img from cstats_validation).name w/o "_rev_cluster_index" and ".nii.gz" 
-    - _cluster_info.txt should be named like: cluster_index_dir + "_cluster_info.txt"
-    - vstats_path / 'stats' / cluster_correction_dir should contain: 
-    - <cluster_index_dir>_rev_cluster_index[_LH | _RH].nii.gz, <cluster_index_dir>_cluster_info.txt, and p_value_threshold.txt
+Use --descriptive for same-animal exploratory ROIs: all supplied cluster IDs
+are retained, animal-level values and effect sizes are exported, and no
+cluster-level significance tests are run. Specify -m and -sk explicitly.
+For paired LH/RH maps, pool within animal; a single bilateral map is preferred.
 
-Inputs:
-    - Output CSVs from from ``cstats_validation``
-    - The current directory should not have other folders when running this script for the first time. 
-    - Directories from ``cstats_summary`` or ``cstats_org_data`` are ok though.
-    - The sample_key.csv file should have the following format:
-        dir_name,condition
-        sample01,control
-        sample02,treatment
+Legacy validation mode (without --descriptive) retains the original pipeline.
+Use separate working directories for each comparison and metric.
 
-Outputs:
-    - For each cluster map, the following output directories are created:
-        - 3D_brains: Files 3D brain models of valid clusters 
-        - valid_clusters_tables_and_legend: Excel files with tables summarizing top regions and defining region abbreviations (for SI tables)
-        - _valid_clusters: valid cluster maps, CSVs for sunburst plots (plot with Flourish), etc.
-        - _valid_clusters_stats: test results for adding asterisks to the xlsx files, etc.
-        - _valid_clusters_prism: CSVs for making bar graphs in GraphPad Prism (refer to the xlsx files for annotations)
-
-``cstats_summary`` runs these commands:
-    - ``cstats_org_data``, ``cstats_group_data``, ``utils_prepend``, ``cstats``, ``cstats_index``, ``cstats_brain_model``, ``cstats_table``, ``cstats_prism``, ``cstats_legend``
-
-Note: 
-    - Only process one comparison at a time. If you have multiple comparisons, run this script separately for each comparison in separate directories.
-    - Then aggregate the results as needed (e.g. to make a legend with all relevant abbeviations, copy the .xlsx files to a central location and run ``cstats_legend``).
-    - See ``cstats`` for more information on -cp and -hg.
-
-If you need to rerun this script, delete the following directories and files in the current working directory:
-find . -name _valid_clusters -exec rm -rf {} \; -o -name cluster_validation_summary_t-test.csv -exec rm -f {} \; -o -name cluster_validation_summary_tukey.csv -exec rm -f {} \; -o -name 3D_brains -exec rm -rf {} \; -o -name valid_clusters_tables_and_legend -exec rm -rf {} \; -o -name _valid_clusters_stats -exec rm -rf {} \;
-
-If you want to aggregate CSVs for sunburst plots of valid clusters, run this in a root directory:
-find . -name "valid_clusters_sunburst.csv" -exec sh -c 'cp {} ./$(basename $(dirname $(dirname {})))_$(basename {})' \;
-
-Likewise, you can aggregate raw data (raw_data_for_t-test_pooled.csv), stats (t-test_results.csv), and prism files (..._summary_for_valid_clusters.csv).
-
-Usage if running directly after ``cstats_validation``:
-------------------------------------------------------
-    cstats_summary -c <path/config.ini> -cvd 'psilocybin_v_saline_tstat1_q<asterisk>' -vd <path/vstats_dir> -sk <path/sample_key.csv> --groups <group1> <group2> [-hg <higher_group>] [-d <list of paths>] [-v]
-
-Usage from a cluster correction dir after ``cstats_validation``:
-----------------------------------------------------------------
-    cstats_summary -c cluster_summary.ini -cvd 'psilocybin_v_saline_tstat1_q<asterisk>' -vd ../.. -sk <path/sample_key.csv> --groups <group1> <group2> [-hg <higher_group>] [-d <list of paths>] [-v]
-
-Usage if running after ``cstats_validation`` and ``cstats_org_data``:
----------------------------------------------------------------------
-    cstats_summary -c <path/config.ini> -sk <path/sample_key.csv> --groups <group1> <group2> [-hg <higher_group>] [-d <list of paths>] [-v]
+Usage:
+------
+    css --descriptive -m cluster_index.nii.gz -sk sample_key.csv -g Control SD -me label_density mean_in_cluster_rb20 -d /path/to/samples
+    css --descriptive -m cluster_index.nii.gz -sk sample_key.csv -g Control SD --mean-if-dir cluster_mean_IF_dir
+    css -c cluster_summary.ini -cvd 'comparison_q*' -vd path/vstats -sk sample_key.csv -g Control SD -me cell_density -d /path/to/samples
 """
 
 from fnmatch import fnmatch
@@ -79,12 +40,12 @@ def parse_args():
 
     reqs = parser.add_argument_group('Required arguments')
     reqs.add_argument('-c', '--config', help='Path to the config.ini file. Default: unravel/cluster_stats/summary.ini', default=Path(__file__).parent / 'summary.ini', action=SM)
-    reqs.add_argument('-g', '--groups', help='List of group prefixes. 2 groups --> t-test. >2 --> Tukey\'s tests (The first 2 groups reflect the main comparison for validation rates; for cstats)', required=True, nargs='*', action=SM)
+    reqs.add_argument('-g', '--groups', help='Ordered groups; descriptive mode reports pairwise differences, legacy mode runs tests', required=True, nargs='*', action=SM)
 
     # cstats_org_data -d <list of experiment directories> -cvd '*' -td <target_dir> -vd <path/vstats_dir> -v
     cstats_org_data = parser.add_argument_group('Optional args for cstats_org_data')
     cstats_org_data.add_argument('-d', '--dirs', help='Paths to sample?? dirs and/or dirs containing them (space-separated) for batch processing. Default: current dir', nargs='*', default=None, action=SM)
-    cstats_org_data.add_argument('-me', '--metric',help='Metric output from cstats_validation to aggregate (e.g., cell_density, label_density, mean, mean_in_seg)',required=True,action=SM)
+    cstats_org_data.add_argument('-me', '--metric',help='Metric output name(s), without _data.csv (e.g., label_density mean_in_cluster_rb20)',nargs='*',action=SM)
     cstats_org_data.add_argument('-cvd', '--cluster_val_dirs', help='One or more glob patterns matching cluster validation output dirs (relative to ./sample??/clusters/) for cstats_org_data', nargs='*', default=None, action=SM)
     cstats_org_data.add_argument('-vd', '--vstats_path', help='path/vstats_dir (dir vstats was run from) to copy p val, info, and index files (for cstats_org_data)', action=SM)
 
@@ -96,6 +57,17 @@ def parse_args():
     cstats = parser.add_argument_group('Optional args for cstats')
     cstats.add_argument('-cp', '--condition_prefixes', help='Condition prefixes to group related data (optional for cstats)',  nargs='*', default=None, action=SM)
     cstats.add_argument('-hg', '--higher_group', help='Optional. Expected higher-mean group for directional validation in cstats.', default=None, action=SM)
+
+    desc = parser.add_argument_group('Optional descriptive mode')
+    desc.add_argument('--descriptive', action='store_true', help='Retain supplied clusters; export descriptive statistics without tests')
+    desc.add_argument('-m', '--cluster-maps', nargs='*', help='Exact cluster map used for cq; or matching LH and RH maps', action=SM)
+    desc.add_argument('--mean-if-dir', help='Optional cluster-only cstats_mean_IF CSV directory', action=SM)
+    desc.add_argument('--mean-if-map', help='Exact map used by cmi if different from the native quantification map', action=SM)
+    desc.add_argument('--mean-if-tag', default='mean_z', help='Name for atlas mean metric. Default: mean_z', action=SM)
+    desc.add_argument('-o', '--descriptive-output', help='Output directory. Default: descriptive/<cluster map>', action=SM)
+    desc.add_argument('--anatomy', action='store_true', help='Generate anatomical overlap, tables and 3D model for all supplied IDs')
+    desc.add_argument('--anatomy-mirror', action='store_true', help='Mirror a unilateral anatomy map for the 3D model only')
+    desc.add_argument('--anatomy-map', help='Optional atlas-space map for anatomy (same IDs; e.g., unilateral original)', action=SM)
 
     general = parser.add_argument_group('General arguments')
     general.add_argument('-v', '--verbose', help='Increase verbosity. Default: False', action='store_true', default=False)
@@ -133,6 +105,42 @@ def main():
     Configuration.verbose = args.verbose
     verbose_start_msg()
 
+    if args.descriptive:
+        from unravel.cluster_stats.descriptive import run_descriptive, map_ids
+        # Descriptive mode does not need the legacy config unless anatomy is requested.
+        out, ids, maps = run_descriptive(args)
+        if args.anatomy:
+            cfg = load_config(args.config)
+            if len(maps) > 1 and not args.anatomy_map:
+                raise ValueError('Provide --anatomy-map for separate LH/RH maps.')
+            anatomy = Path(args.anatomy_map).resolve() if args.anatomy_map else maps[0]
+            if not np.array_equal(ids, map_ids(anatomy)):
+                raise ValueError('Anatomy map must have exactly the quantified cluster IDs.')
+            folder = out / 'quantified_clusters'
+            index_args = ['-i', anatomy, '-ids', *ids, '-vcd', folder,
+                          '-a', cfg.index.atlas, '-scsv', cfg.index.sunburst_csv_path, '-in', cfg.index.info_csv_path, '-f', '--quantified']
+            if cfg.index.output_rgb_lut:
+                index_args.append('-rgb')
+            run_script('cstats_index', index_args)
+            selected = folder / anatomy.name.replace('.nii.gz', '_quantified_clusters.nii.gz')
+            run_script('cstats_table', ['-ci', selected, '-vcd', folder, '-t', cfg.table.top_regions,
+                                       '-pv', cfg.table.percent_vol, '-csv', cfg.index.info_csv_path,
+                                       '-rgb', cfg.table.rgbs, '--quantified'])
+            brain_args = ['-i', selected, '-ax', cfg.brain.axis, '-s', cfg.brain.shift,
+                          '-sa', cfg.brain.split_atlas, '-csv', cfg.brain.csv_path, '-f']
+            if args.anatomy_mirror:
+                brain_args.append('-m')
+            run_script('cstats_brain_model', brain_args)
+            tables = sorted(folder.glob('*_quantified_clusters_table.xlsx'))
+            if tables:
+                run_script('cstats_legend', ['-i', *tables, '-csv', cfg.index.info_csv_path])
+        elif args.anatomy_mirror:
+            raise ValueError('--anatomy-mirror requires --anatomy.')
+        verbose_end_msg()
+        return
+    if not args.metric or len(args.metric) != 1:
+        raise ValueError('Legacy validation mode requires exactly one -me metric.')
+    args.metric = args.metric[0]
     cfg = load_config(args.config)
     
     # Run cstats_org_data to aggregate data from cstats_validation (i.e., copy files from sample??/clusters/<cluster_val_dir>/ to .)

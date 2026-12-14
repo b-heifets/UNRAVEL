@@ -20,6 +20,7 @@ Usage:
 import nibabel as nib
 import numpy as np
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from rich import print
 from rich.live import Live
 from rich.traceback import install
@@ -44,7 +45,7 @@ def parse_args():
     opts.add_argument('-o', '--output', help='Save as rel_path/native_image.zarr (fast) or rel_path/native_image.nii.gz if provided', default=None, action=SM)
     opts.add_argument('-fri', '--fixed_reg_in', help='Fixed input for registration (``reg``). Default: autofl_50um_masked_fixed_reg_input.nii.gz', default="autofl_50um_masked_fixed_reg_input.nii.gz", action=SM)
     opts.add_argument('-pad', '--pad_percent', help='Padding percentage from ``reg``. Default: from parameters/pad_percent.txt or 0.25.', type=float, action=SM)
-    opts.add_argument('-inp', '--interpol', help='Interpolator for warping with ants.apply_transforms (nearestNeighbor, multiLabel \[default], linear, bSpline)', default="multiLabel", action=SM)
+    opts.add_argument('-inp', '--interpol', help='Interpolator for warping with ants.apply_transforms (nearestNeighbor, multiLabel (default), linear, bSpline)', default="multiLabel", action=SM)
     opts.add_argument('-md', '--metadata', help='path/metadata.txt. Default: parameters/metadata.txt', default="parameters/metadata.txt", action=SM)
     opts.add_argument('-ro', '--reg_outputs', help="Name of folder w/ outputs from registration. Default: reg_outputs", default="reg_outputs", action=SM)
     opts.add_argument('-r', '--reg_res', help='Resolution of registration inputs in microns. Default: 50', default='50',type=int, action=SM)
@@ -100,7 +101,7 @@ def scale_to_full_res(ndarray, full_res_dims, zoom_order=0):
     return scaled_img
 
 @print_func_name_args_times()
-def to_native(sample_path, reg_outputs, fixed_reg_in, moving_img_path, metadata_rel_path, reg_res, miracl, zoom_order, interpol, output=None, pad_percent=0.25):
+def to_native(sample_path, reg_outputs, fixed_reg_in, moving_img_path, metadata_rel_path, reg_res, miracl, zoom_order, interpol, output=None, pad_percent=0.25, fresh_warp=False, compact_labels=False):
     """Warp image from atlas space to tissue space and scale to full resolution"""
 
     # Warp the moving image to tissue space
@@ -108,15 +109,37 @@ def to_native(sample_path, reg_outputs, fixed_reg_in, moving_img_path, metadata_
     warp_outputs_dir = reg_outputs_path / "warp_outputs" 
     warp_outputs_dir.mkdir(exist_ok=True, parents=True)
     warped_nii_path = str(warp_outputs_dir / str(Path(moving_img_path).name).replace(".nii.gz", "_in_tissue_space.nii.gz"))
-    if not Path(warped_nii_path).exists():
-        print(f'\n    Warping the moving image to tissue space\n')
-        fixed_img_for_reg_path = str(reg_outputs_path / fixed_reg_in)
-        warp(reg_outputs_path=reg_outputs_path, moving_img_path=moving_img_path, fixed_img_path=fixed_img_for_reg_path, output_path=warped_nii_path, inverse=False, interpol=interpol)
+    def load_warp(path):
+        warped_nii = nib.load(path)
+        moving_nii = nib.load(moving_img_path)
+        img = np.asanyarray(warped_nii.dataobj).squeeze()
+        if compact_labels:
+            if not np.isfinite(img).all() or np.any(img < 0) or np.any(img != np.floor(img)):
+                raise ValueError('Warped cluster labels must be finite nonnegative integers.')
+            maximum = int(img.max())
+            if maximum > np.iinfo(np.uint32).max:
+                raise ValueError('Cluster IDs exceed uint32.')
+            dtype = np.uint8 if maximum <= 255 else np.uint16 if maximum <= 65535 else np.uint32
+            return img.astype(dtype, copy=False)
+        return img.astype(moving_nii.header.get_data_dtype(), copy=False)
 
-    # Lower bit depth to match atlas space image
-    warped_nii = nib.load(warped_nii_path)
-    moving_nii = nib.load(moving_img_path)
-    warped_img = np.asanyarray(warped_nii.dataobj, dtype=moving_nii.header.get_data_dtype()).squeeze()
+    def run_warp(path):
+        print('\n    Warping the moving image to tissue space\n')
+        fixed_img_for_reg_path = str(reg_outputs_path / fixed_reg_in)
+        warp(reg_outputs_path=reg_outputs_path, moving_img_path=moving_img_path,
+             fixed_img_path=fixed_img_for_reg_path, output_path=str(path), inverse=False, interpol=interpol)
+
+    if fresh_warp:
+        # Use a unique output so neither an older basename-based cache nor a
+        # concurrent quantification can silently supply the wrong cluster map.
+        with TemporaryDirectory(prefix='cq_', dir=warp_outputs_dir) as tmp:
+            temporary = Path(tmp) / 'warped.nii.gz'
+            run_warp(temporary)
+            warped_img = load_warp(temporary)
+    else:
+        if not Path(warped_nii_path).exists():
+            run_warp(warped_nii_path)
+        warped_img = load_warp(warped_nii_path)
 
     # Load resolutions and dimensions of full res image for scaling 
     metadata_path = sample_path / metadata_rel_path

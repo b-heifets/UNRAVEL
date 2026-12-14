@@ -74,15 +74,14 @@ def calculate_regional_volumes(img, atlas, atlas_res_in_um):
         - volumes_dict (dict): a dictionary of region volumes (key = region ID, value = volume in mm^3)
     """
     
-    img[img > 0] = 1 # Binarize input image
-    img = img.astype(np.int16)
-    img *= atlas
-    uniq_values, counts = np.unique(img, return_counts=True)
-    volumes = (atlas_res_in_um**3 * counts) / 1000000000  # Convert voxel counts to cubic mm
-    uniq_values = uniq_values[1:]
-    volumes = volumes[1:]
+    if img.shape != atlas.shape:
+        raise ValueError('Image and atlas shapes differ.')
+    labels = atlas[img > 0]
+    labels = labels[labels > 0]
+    ids, counts = np.unique(labels, return_counts=True)
+    res = np.broadcast_to(np.asarray(atlas_res_in_um, dtype=float), (3,))
+    return dict(zip(ids, counts * np.prod(res) / 1e9))
 
-    return dict(zip(uniq_values, volumes))
 
 def sunburst(img, atlas, atlas_res_in_um, output_path, sunburst_csv_path='sunburst_IDPath_Abbrv.csv', info_csv_path='CCFv3-2020_info.csv', output_rgb_lut=False, depth=10):
     """Generate a sunburst plot of regional volumes that cluster comprise across the ABA hierarchy.
@@ -161,10 +160,12 @@ def main():
     atlas_nii = nib.load(args.atlas)
     atlas = np.asanyarray(atlas_nii.dataobj, dtype=atlas_nii.header.get_data_dtype()).squeeze()
 
+    if img.shape != atlas.shape or not np.allclose(nii.affine, atlas_nii.affine, rtol=1e-5, atol=1e-4):
+        raise ValueError('Image and atlas grids differ.')
+
     # Get the atlas resolution
     atlas_res = atlas_nii.header.get_zooms() # (x, y, z) in mm
-    xyx_res_in_mm = atlas_res[0]
-    xyz_res_in_um = xyx_res_in_mm * 1000
+    xyz_res_in_um = np.asarray(atlas_res[:3]) * 1000
 
     output_name = str(Path(args.input).name).replace('.nii.gz', '_sunburst.csv')
     output_path = Path(args.input).parent / output_name
