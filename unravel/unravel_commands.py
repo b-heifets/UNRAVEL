@@ -452,6 +452,12 @@ def main():
                 "common": True,
                 "alias": "zc"
             },
+            "cstats_z_artifact_check_batch": {
+                "module": "unravel.cluster_stats.z_artifact_check_batch",
+                "description": "Batch whole-cluster direction checks for UNRAVEL pairwise comparisons.",
+                "common": True,
+                "alias": "zcb"
+            },
         },
         "Region-wise stats": {
             "rstats": {

@@ -30,6 +30,7 @@ unravel.cluster_stats package
    reshape
    effect_sizes/toc
    z_artifact_check
+   z_artifact_check_batch
 
 .. automodule:: unravel.cluster_stats
    :members:
