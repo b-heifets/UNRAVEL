@@ -3,7 +3,8 @@
 """
 Use ``cstats_mean_intensity`` (``cmi``) to extract mean voxel intensities (raw intensity or z-score) within clusters.
 
-Specify -mn z for z-scored inputs; -mn intensity (default) preserves legacy output naming.
+Specify -mn z for z-scored inputs; the default measurement tag is intensity.
+Use -o to provide a concise output directory while retaining source-map provenance.
 
 If an atlas is provided with ``--atlas/-a``, this measures mean intensity in each
 atlas region within each cluster.
@@ -20,10 +21,12 @@ Inputs:
 Outputs:
     - Cluster-only mode:
         ./cluster_mean_<measure>_<cluster_index>/image_name.csv
+        (or the path specified with -o/--output-dir)
         Columns: condition, sample, cluster_ID, n_voxels, mean_intensity (unchanged for compatibility)
 
     - Cluster-region mode:
         ./cluster_region_mean_<measure>_<cluster_index>/image_name.csv
+        (or the path specified with -o/--output-dir)
         Columns: condition, sample, cluster_ID, region_ID, region, abbr, n_voxels, mean_intensity
 
 Next steps:
@@ -35,7 +38,7 @@ Next steps:
 
 Usage:
 ------
-    cstats_mean_intensity -mn z -i path/rev_cluster_index.nii.gz [-ip '`*`.nii.gz'] [-c 1 2 3] [-v]
+    cstats_mean_intensity -mn z -i path/rev_cluster_index.nii.gz -ip '*.nii.gz' [-o cmz_contrast_t1] [-c 1 2 3] [-v]
 
 Usage for region means within clusters:
 ---------------------------------------
@@ -108,6 +111,13 @@ def parse_args():
         '-mn', '--measure-name',
         default='intensity', action=SM,
         help='Short measurement tag for output folders (e.g. z, intensity, raw). Default: intensity',
+    )
+    opts.add_argument(
+        '-o', '--output-dir',
+        help='Optional output directory for CSVs and provenance manifest. '
+             'Default: cluster_mean_<measure>_<cluster_index> '
+             '(or cluster_region_mean_<measure>_<cluster_index>).',
+        action=SM,
     )
 
     general = parser.add_argument_group('General arguments')
@@ -281,7 +291,8 @@ def main():
 
     mode = f"cluster_region_mean_{measure}" if args.atlas else f"cluster_mean_{measure}"
     input_name = str(Path(args.input).name).replace(".nii.gz", "")
-    output_folder = Path(f"{mode}_{input_name}")
+    output_folder = (Path(args.output_dir).expanduser() if args.output_dir
+                     else Path(f"{mode}_{input_name}"))
     output_folder.mkdir(parents=True, exist_ok=True)
 
     # Preserve the source image and output measure for downstream summaries.

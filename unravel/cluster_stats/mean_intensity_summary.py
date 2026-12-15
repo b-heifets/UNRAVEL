@@ -177,7 +177,7 @@ def parse_args():
     opts.add_argument('-a', '--atlas', default=os.environ.get('ATLAS') or None, action=SM,
                       help='Atlas for whole-cluster anatomy. Default: $ATLAS if set.')
     opts.add_argument('--cluster-index', action=SM,
-                      help='Cluster index for anatomy. Default: source from mean_intensity_manifest.json (or legacy mean_intensity_manifest.json).')
+                      help='Cluster index for anatomy. Default: source from mean_intensity_manifest.json (or legacy mean_IF_manifest.json).')
     opts.add_argument('--heatmap', action='store_true',
                       help='Save a heatmap of group means centered within each cluster.')
 
@@ -196,7 +196,7 @@ def resolve_measure_name(explicit):
     """Prefer explicit tag; otherwise infer from cmi metadata or its directory name."""
     if explicit is not None:
         return validate_measure_name(explicit)
-    manifest = next((f for f in (Path('mean_intensity_manifest.json'), Path('mean_intensity_manifest.json')) if f.is_file()), None)
+    manifest = next((f for f in (Path('mean_intensity_manifest.json'), Path('mean_IF_manifest.json')) if f.is_file()), None)
     if manifest is not None:
         try:
             measure = json.loads(manifest.read_text()).get('measure_name')
@@ -313,7 +313,7 @@ def resolve_cluster_index(explicit=None):
     """Use the exact cluster index recorded by cmi, unless explicitly overridden."""
     if explicit:
         return Path(explicit).expanduser().resolve(strict=True)
-    manifest = next((f for f in (Path('mean_intensity_manifest.json'), Path('mean_intensity_manifest.json')) if f.is_file()), None)
+    manifest = next((f for f in (Path('mean_intensity_manifest.json'), Path('mean_IF_manifest.json')) if f.is_file()), None)
     if manifest is None:
         raise FileNotFoundError('No mean-intensity manifest found; supply --cluster-index.')
     stamp = json.loads(manifest.read_text()).get('cluster_map')
@@ -439,11 +439,11 @@ def load_all_data():
 
     # For backward compatibility
     if "mean_intensity" not in df.columns:
-        if "mean_intensity_intensity" in df.columns:
-            df["mean_intensity"] = df["mean_intensity_intensity"]
+        if "mean_IF_intensity" in df.columns:
+            df["mean_intensity"] = df["mean_IF_intensity"]
         else:
             raise KeyError(
-                "Input CSVs must contain mean_intensity or mean_intensity_intensity."
+                "Input CSVs must contain mean_intensity or mean_IF_intensity."
             )
 
     return df
