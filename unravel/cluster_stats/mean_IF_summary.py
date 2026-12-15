@@ -15,12 +15,16 @@ Outputs:
     - cluster_mean_IF_summary/cluster_<cluster_id>.pdf
     - cluster_region_mean_IF_summary/cluster_<cluster_id>_region_<region_id>.pdf
     - Summary CSV with t-test, Tukey, or Dunnett results
+    - Wide group summary (N, mean, SD, SEM, differences, Hedges g)
+    - Optional group-mean heatmap (PDF), centered within each cluster or cluster-region pair
 
 Note:
     - The first word of each CSV filename is used as the group name.
       Example: Control_sample01_cFos_z.csv -> group = Control
     - If significant differences are found, a prefix '_' is added to the plot filename.
     - For Dunnett's test, the first group in --order is used as the control.
+    - --heatmap -s generates the heatmap and CSVs without individual plots.
+    - Heatmap centering subtracts the unweighted mean across groups; it does not z-score rows.
 
 Usage for cluster-only t-tests:
 -------------------------------
@@ -50,6 +54,8 @@ Usage with optional region LUT:
 import matplotlib as mpl
 mpl.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+from itertools import combinations
 import numpy as np
 import os
 import pandas as pd
@@ -138,10 +144,13 @@ def parse_args():
     )
     opts.add_argument(
         '-s', '--skip_plots',
-        help='Only write summary CSVs; do not generate PDF plots.',
+        help='Skip individual cluster plots; still write CSVs and any requested heatmap.',
         action='store_true',
         default=False,
     )
+
+    opts.add_argument('--heatmap', action='store_true',
+                      help='Save a heatmap of group means centered within each cluster.')
 
     general = parser.add_argument_group('General arguments')
     general.add_argument('-v', '--verbose', help='Increase verbosity. Default: False.', action='store_true', default=False)
@@ -307,6 +316,79 @@ def safe_col_name(text):
         .replace("(", "")
         .replace(")", "")
     )
+
+
+def group_summary(df, order, id_cols, region_lut=None):
+    """One row per ROI, with group descriptives and pairwise group2 - group1 effects."""
+    stats = df.groupby(id_cols + ['group'], observed=True)['mean_intensity'].agg(
+        n='count', mean='mean', sd='std', sem='sem'
+    ).unstack('group')
+    wide = pd.DataFrame(index=stats.index)
+    names = {group: safe_col_name(group) for group in order}
+    if len(set(names.values())) != len(order):
+        raise ValueError('Group names must remain distinct after CSV column sanitization.')
+
+    for group in order:
+        for metric in ('n', 'mean', 'sd', 'sem'):
+            wide[f'{metric}_{names[group]}'] = stats[(metric, group)]
+
+    for a, b in combinations(order, 2):
+        n1, n2 = stats[('n', a)], stats[('n', b)]
+        dof = n1 + n2 - 2
+        delta = stats[('mean', b)] - stats[('mean', a)]
+        pooled = np.sqrt(((n1 - 1) * stats[('sd', a)]**2 +
+                          (n2 - 1) * stats[('sd', b)]**2) / dof.where(dof > 0))
+        valid = (n1 >= 2) & (n2 >= 2) & (pooled > 0)
+        suffix = f'{names[b]}_minus_{names[a]}'
+        wide[f'diff_{suffix}'] = delta
+        wide[f'hedges_g_{suffix}'] = (
+            delta / pooled.where(valid) * (1 - 3 / (4 * dof - 1))
+        )
+
+    wide = wide.reset_index()
+    if 'region_ID' in id_cols and region_lut is not None:
+        info = [get_region_info(r, region_lut) for r in wide['region_ID']]
+        wide.insert(len(id_cols), 'region', [name for name, _ in info])
+        wide.insert(len(id_cols) + 1, 'abbr', [abbr for _, abbr in info])
+    return wide
+
+
+def plot_heatmap(summary, order, labels, ylabel, output):
+    """Center group means within each ROI, retaining the original measurement units."""
+    means = summary[[f'mean_{safe_col_name(group)}' for group in order]].copy()
+    means.columns = labels
+    centered = means.sub(means.mean(axis=1), axis=0)
+    row_labels = summary['cluster_ID'].map(lambda cid: f'Cluster {cid}')
+    if 'region_ID' in summary:
+        regions = summary['region_ID'].astype(str)
+        if 'abbr' in summary:
+            regions = summary['abbr'].fillna('').astype(str)
+            regions = regions.where(regions.eq(''), regions + ' | ') + summary['region_ID'].astype(str)
+        row_labels += ' | ' + regions
+    centered.index = row_labels
+
+    # Use a common symmetric color scale across pages, not per-row z-scores.
+    limit = np.nanmax(np.abs(centered.to_numpy()))
+    if not np.isfinite(limit) or limit == 0:
+        limit = 1.0
+    with PdfPages(output) as pdf:
+        for start in range(0, len(centered), 40):
+            page = centered.iloc[start:start + 40]
+            fig, ax = plt.subplots(figsize=(max(5, 0.85 * len(order) + 2),
+                                             max(2.8, 0.30 * len(page) + 1.6)))
+            sns.heatmap(page, cmap='RdBu_r', center=0, vmin=-limit, vmax=limit,
+                        mask=page.isna(), linewidths=0.25, linecolor='white',
+                        cbar_kws={'label': f'{ylabel} (group-centered)'},
+                        xticklabels=True, yticklabels=True, ax=ax)
+            ax.set_xlabel('')
+            ax.set_ylabel('')
+            ax.tick_params(axis='x', rotation=30)
+            ax.tick_params(axis='y', rotation=0)
+            ax.set_title('Group means relative to the mean across groups')
+            fig.tight_layout()
+            pdf.savefig(fig, bbox_inches='tight')
+            plt.close(fig)
+    print(f'Heatmap saved to ./{output}')
 
 
 def write_dunnett_wide_csv(test_df_all, output_folder, output_prefix, order):
@@ -689,6 +771,9 @@ def main():
     if len(args.order) < 2:
         raise ValueError("At least two groups are required for comparison.")
 
+    if len(set(args.order)) != len(args.order) or len(set(args.labels)) != len(args.labels):
+        raise ValueError("Group names and labels must be unique.")
+
     if len(args.order) == 2:
         test_type = "ttest" if args.test is None else args.test
     elif len(args.order) > 2 and args.test is None:
@@ -707,6 +792,7 @@ def main():
 
     all_df = load_all_data()
     has_regions = "region_ID" in all_df.columns
+    all_df = all_df[all_df["group"].isin(args.order)].copy()
 
     if args.cluster_ids:
         all_df = all_df[all_df["cluster_ID"].isin(args.cluster_ids)]
@@ -716,6 +802,9 @@ def main():
 
     if all_df.empty:
         raise ValueError("No data left after filtering by cluster_ID and/or region_ID.")
+
+    if not np.isfinite(all_df["mean_intensity"]).all():
+        raise ValueError("Non-finite mean intensities in selected data; check cmi outputs.")
 
     region_lut = load_region_lut(args.lut) if has_regions else None
 
@@ -786,6 +875,15 @@ def main():
 
     print(f"\n{test_df_all}\n")
     print(f"Summary CSV saved to ./{output_csv}")
+
+    summary = group_summary(all_df, args.order, id_cols, region_lut)
+    summary_csv = output_folder / f'{output_prefix}_descriptive.csv'
+    summary.to_csv(summary_csv, index=False)
+    print(f'Group summary CSV saved to ./{summary_csv}')
+
+    if args.heatmap:
+        plot_heatmap(summary, args.order, args.labels, args.ylabel,
+                     output_folder / f'{output_prefix}_heatmap.pdf')
 
     if test_type == "dunnett":
         write_dunnett_wide_csv(
