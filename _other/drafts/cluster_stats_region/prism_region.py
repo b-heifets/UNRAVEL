@@ -69,7 +69,7 @@ def parse_args():
 # /usr/local/UNRAVEL_dev/unravel/cluster_stats/prism.py:190: PerformanceWarning: dropping on a non-lexsorted multi-index without a level parameter may impact performance.
 # density_col_summary_df_sum = density_col_summary_df_sum.drop('cluster_ID').reset_index().T
 # TODO: Simplify and improve handling when data is missing or empty 
-# TODO: Restore support for processing CSVs from cstats_mean_IF with generic schema (also need to handle pooling and excluded hemispheres). 
+# TODO: Restore support for processing CSVs from cstats_mean_intensity with generic schema (also need to handle pooling and excluded hemispheres). 
 
 def sort_samples(sample_names):
     # Extract the numeric part of the sample names and sort by it
@@ -311,7 +311,7 @@ def main():
     support_col = schema['support_col']
     aggregation_method = schema['aggregation_method']
 
-    # Generate a summary table for the main metric column (e.g., cell_count, label_volume, mean_IF_intensity)
+    # Generate a summary table for the main metric column (e.g., cell_count, label_volume, mean_intensity)
     value_summary_df = generate_summary_table(csv_files, schema, field='value')
 
     if support_col is not None:
