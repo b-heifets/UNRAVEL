@@ -17,6 +17,7 @@ Outputs:
     - Summary CSV with t-test, Tukey, or Dunnett results
     - Wide group summary (N, mean, SD, SEM, differences, Hedges g)
     - Optional group-mean heatmap (PDF), centered within each cluster or cluster-region pair
+    - Optional cluster_anatomy.csv and anatomical annotations for whole-cluster results
 
 Note:
     - The first word of each CSV filename is used as the group name.
@@ -25,6 +26,10 @@ Note:
     - For Dunnett's test, the first group in --order is used as the control.
     - --heatmap -s generates the heatmap and CSVs without individual plots.
     - Heatmap centering subtracts the unweighted mean across groups; it does not z-score rows.
+    - Whole-cluster anatomy uses --atlas or $ATLAS and the cluster map in the cmi manifest.
+    - Use --cluster-index if the original map was moved or no manifest is available.
+    - Region percentages refer to the entire original cluster, not just atlas-labeled voxels.
+    - --atlas annotates whole clusters; it does not split fluorescence measurements.
 
 Usage for cluster-only t-tests:
 -------------------------------
@@ -57,6 +62,7 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from itertools import combinations
 import numpy as np
+import json
 import os
 import pandas as pd
 import seaborn as sns
@@ -71,6 +77,9 @@ from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
 from unravel.core.config import Configuration
 from unravel.core.utils import log_command, verbose_start_msg, verbose_end_msg
 
+
+DEFAULT_ATLAS_LUT = "CCFv3-2020_info.csv"
+DEFAULT_REGION_LUT = "CCFv3-2020__regionID_side_IDpath_region_abbr.csv"
 
 # Set Arial as the font
 mpl.rcParams['font.family'] = 'Arial'
@@ -131,7 +140,7 @@ def parse_args():
     )
     opts.add_argument(
         '-l', '--lut',
-        help='Optional region LUT CSV path or CSV name in unravel/core/csvs/. Expected columns: Region_ID, Region, Abbr.',
+        help='Region LUT path or bundled CSV name. Default: CCFv3-2020_info.csv for cluster anatomy; CCFv3-2020 region/side LUT for subregions.',
         default=None,
         action=SM,
     )
@@ -149,6 +158,10 @@ def parse_args():
         default=False,
     )
 
+    opts.add_argument('-a', '--atlas', default=os.environ.get('ATLAS') or None, action=SM,
+                      help='Atlas for whole-cluster anatomy. Default: $ATLAS if set.')
+    opts.add_argument('--cluster-index', action=SM,
+                      help='Cluster index for anatomy. Default: source from mean_IF_manifest.json.')
     opts.add_argument('--heatmap', action='store_true',
                       help='Save a heatmap of group means centered within each cluster.')
 
@@ -201,16 +214,18 @@ def load_region_lut(lut):
 
     df = pd.read_csv(lut_path)
 
-    if "Region_ID" not in df.columns:
-        raise KeyError("LUT must contain a Region_ID column.")
-
-    if "Region" not in df.columns and "Name" in df.columns:
-        df = df.rename(columns={"Name": "Region"})
-
-    keep_cols = [col for col in ["Region_ID", "Region", "Abbr"] if col in df.columns]
-    df = df[keep_cols].drop_duplicates(subset=["Region_ID"])
-
-    return df
+    if 'Region_ID' not in df:
+        if 'lowered_ID' not in df:
+            raise KeyError('LUT must contain Region_ID or lowered_ID.')
+        df = df.rename(columns={'lowered_ID': 'Region_ID'})
+    for old, new in [('Name', 'Region'), ('full_structure_name', 'Region'),
+                     ('abbreviation', 'Abbr'), ('general_region', 'General_region')]:
+        if new not in df and old in df:
+            df = df.rename(columns={old: new})
+    cols = ['Region_ID', 'Region', 'Abbr', 'General_region']
+    df = df.reindex(columns=cols)
+    df['Region_ID'] = pd.to_numeric(df['Region_ID'], errors='coerce')
+    return df.dropna(subset=['Region_ID']).drop_duplicates('Region_ID')
 
 
 def get_region_info(region_id, region_lut=None):
@@ -227,7 +242,81 @@ def get_region_info(region_id, region_lut=None):
     region = row["Region"] if "Region" in row.index else None
     abbr = row["Abbr"] if "Abbr" in row.index else None
 
-    return region, abbr
+    return (None if pd.isna(region) else region, None if pd.isna(abbr) else abbr)
+
+
+def resolve_cluster_index(explicit=None):
+    """Use the exact cluster index recorded by cmi, unless explicitly overridden."""
+    if explicit:
+        return Path(explicit).expanduser().resolve(strict=True)
+    manifest = Path('mean_IF_manifest.json')
+    if not manifest.is_file():
+        raise FileNotFoundError('No mean_IF_manifest.json; supply --cluster-index.')
+    stamp = json.loads(manifest.read_text()).get('cluster_map')
+    if not isinstance(stamp, list) or len(stamp) != 3:
+        raise ValueError('Invalid cluster_map in mean_IF_manifest.json; supply --cluster-index.')
+    path = Path(stamp[0])
+    if not path.is_file():
+        raise FileNotFoundError(f'{path}: source cluster map missing; supply --cluster-index.')
+    stat = path.stat()
+    if [stat.st_size, stat.st_mtime_ns] != stamp[1:]:
+        raise ValueError(f'{path}: cluster map changed since cmi. Rerun cmi before annotating.')
+    return path
+
+
+def cluster_anatomy(cluster_index, atlas_path, lut, ids):
+    """Atlas overlap of the selected whole clusters; no fluorescence is remeasured."""
+    import nibabel as nib
+    from unravel.cluster_stats.sunburst import calculate_regional_volumes
+
+    def affine_mm(nii):
+        factor = {'unknown': 1, 'mm': 1, 'micron': .001, 'meter': 1000}[nii.header.get_xyzt_units()[0]]
+        affine = nii.affine.copy()
+        affine[:3, :] *= factor
+        return affine
+
+    ci, at = nib.load(str(cluster_index)), nib.load(str(atlas_path))
+    affine, atlas_affine = affine_mm(ci), affine_mm(at)
+    if len(ci.shape) != 3 or ci.shape != at.shape or not np.allclose(affine, atlas_affine, rtol=1e-5, atol=1e-4):
+        raise ValueError('Cluster index and atlas grids differ. Use the matching atlas.')
+    labels, atlas = np.asanyarray(ci.dataobj), np.asanyarray(at.dataobj)
+    for img in (labels, atlas):
+        if not np.isfinite(img).all() or np.any(img < 0) or np.any(img != np.floor(img)):
+            raise ValueError('Cluster index and atlas must contain nonnegative integer labels.')
+    res = nib.affines.voxel_sizes(affine) * 1000
+    voxel_volume = np.prod(res) / 1e9
+    if not np.isfinite(voxel_volume) or voxel_volume <= 0:
+        raise ValueError('Invalid atlas voxel volume.')
+    lookup = lut.set_index('Region_ID').to_dict('index')
+    rows = []
+    for cid in sorted(set(ids)):
+        mask = labels == cid
+        n = np.count_nonzero(mask)
+        if not n:
+            raise ValueError(f'Cluster {cid} absent from source cluster index.')
+        volume = n * voxel_volume
+        overlaps = calculate_regional_volumes(mask, atlas, res)
+        ranked = sorted(overlaps.items(), key=lambda item: (-item[1], item[0]))
+        cog = [axis.mean() for axis in np.nonzero(mask)]
+        row = dict(cluster_ID=cid, cluster_volume_mm3=volume,
+                   atlas_labeled_percent=100 * sum(overlaps.values()) / volume,
+                   cog_x_vox=cog[0], cog_y_vox=cog[1], cog_z_vox=cog[2],
+                   dominant_region_ID=None, dominant_region=None, dominant_abbr=None,
+                   dominant_region_percent=None, general_region=None, top_regions='')
+        top = []
+        for i, (rid, rv) in enumerate(ranked[:4]):
+            info = lookup.get(rid, {})
+            abbr = info.get('Abbr')
+            abbr = str(abbr) if pd.notna(abbr) and str(abbr) else f'ID {rid}'
+            pct = 100 * rv / volume
+            top.append(f'{abbr} ({pct:.1f}%)')
+            if i == 0:
+                row.update(dominant_region_ID=int(rid), dominant_region=info.get('Region'),
+                           dominant_abbr=abbr, dominant_region_percent=pct,
+                           general_region=info.get('General_region'))
+        row['top_regions'] = '; '.join(top)
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def load_all_data():
@@ -365,6 +454,8 @@ def plot_heatmap(summary, order, labels, ylabel, output):
             regions = summary['abbr'].fillna('').astype(str)
             regions = regions.where(regions.eq(''), regions + ' | ') + summary['region_ID'].astype(str)
         row_labels += ' | ' + regions
+    elif 'dominant_abbr' in summary:
+        row_labels += summary['dominant_abbr'].fillna('').map(lambda a: f' | {a}' if a else '')
     centered.index = row_labels
 
     # Use a common symmetric color scale across pages, not per-row z-scores.
@@ -391,7 +482,7 @@ def plot_heatmap(summary, order, labels, ylabel, output):
     print(f'Heatmap saved to ./{output}')
 
 
-def write_dunnett_wide_csv(test_df_all, output_folder, output_prefix, order):
+def write_dunnett_wide_csv(test_df_all, output_folder, output_prefix, order, anatomy=None):
     """
     Write a wide-format Dunnett summary CSV.
 
@@ -471,6 +562,8 @@ def write_dunnett_wide_csv(test_df_all, output_folder, output_prefix, order):
         rows.append(row)
 
     wide_df = pd.DataFrame(rows)
+    if anatomy is not None:
+        wide_df = wide_df.merge(anatomy, on='cluster_ID', validate='one_to_one')
 
     output_csv = output_folder / f"{output_prefix}_dunnett_wide.csv"
     wide_df.to_csv(output_csv, index=False)
@@ -647,6 +740,7 @@ def plot_data(
     ylabel="Mean IF Intensity",
     region_lut=None,
     symbol_alpha=1.0,
+    anatomy=None,
 ):
     """Plot data and return stats for one cluster or cluster-region pair."""
     df = get_pair_df(all_df, cluster_id, region_id)
@@ -725,6 +819,8 @@ def plot_data(
 
     if region_id is None:
         title = f"Cluster: {cluster_id}"
+        if anatomy is not None and anatomy.get("top_regions"):
+            title += " | " + anatomy["top_regions"]
         file_stem = f"cluster_{cluster_id}"
     else:
         if region_abbr:
@@ -806,7 +902,16 @@ def main():
     if not np.isfinite(all_df["mean_intensity"]).all():
         raise ValueError("Non-finite mean intensities in selected data; check cmi outputs.")
 
-    region_lut = load_region_lut(args.lut) if has_regions else None
+    region_lut = load_region_lut(args.lut or DEFAULT_REGION_LUT) if has_regions else None
+    anatomy = None
+    if not has_regions and args.atlas:
+        cluster_index = resolve_cluster_index(args.cluster_index)
+        anatomy = cluster_anatomy(cluster_index, args.atlas,
+                                  load_region_lut(args.lut or DEFAULT_ATLAS_LUT),
+                                  all_df['cluster_ID'].unique())
+        print(f'Anatomy: {cluster_index} | {args.atlas}')
+    elif not has_regions and args.cluster_index:
+        raise ValueError('--cluster-index requires --atlas or $ATLAS.')
 
     if has_regions:
         pairs_to_process = (
@@ -870,6 +975,9 @@ def main():
     output_folder.mkdir(parents=True, exist_ok=True)
 
     output_prefix = "cluster_region_mean_IF_summary" if has_regions else "cluster_mean_IF_summary"
+    if anatomy is not None:
+        anatomy.to_csv(output_folder / 'cluster_anatomy.csv', index=False)
+        test_df_all = test_df_all.merge(anatomy, on='cluster_ID', validate='many_to_one')
     output_csv = output_folder / f"{output_prefix}_{test_type}.csv"
     test_df_all.to_csv(output_csv, index=False)
 
@@ -877,7 +985,9 @@ def main():
     print(f"Summary CSV saved to ./{output_csv}")
 
     summary = group_summary(all_df, args.order, id_cols, region_lut)
-    summary_csv = output_folder / f'{output_prefix}_descriptive.csv'
+    if anatomy is not None:
+        summary = summary.merge(anatomy, on='cluster_ID', validate='one_to_one')
+    summary_csv = output_folder / f'{output_prefix}_descriptive.csv' 
     summary.to_csv(summary_csv, index=False)
     print(f'Group summary CSV saved to ./{summary_csv}')
 
@@ -891,9 +1001,11 @@ def main():
             output_folder,
             output_prefix,
             args.order,
+            anatomy=anatomy,
         )
 
     if not args.skip_plots:
+        anatomy_by_id = anatomy.set_index('cluster_ID').to_dict('index') if anatomy is not None else {}
         for _, pair in pairs_to_process.iterrows():
             cluster_id = int(pair["cluster_ID"])
             region_id = int(pair["region_ID"]) if has_regions else None
@@ -915,6 +1027,7 @@ def main():
                 ylabel=args.ylabel,
                 region_lut=region_lut,
                 symbol_alpha=args.symbol_alpha,
+                anatomy=anatomy_by_id.get(cluster_id),
             )
 
     verbose_end_msg()
