@@ -16,9 +16,10 @@ Inputs:
 Outputs:
     - Saved to ./<test_type>_plots_<side>
     - Plots for each region with values for each group (e.g., Saline, MDMA, Meth)
-    - Summary of significant differences between groups
+    - Regional comparisons (uncorrected across regions) and descriptive plots
     - regional_values_all.csv (Columns: columns: Region_ID,Side,Name,Abbr,Saline_sample06,Saline_sample07,...,MDMA_sample01,...,Meth_sample23,...)
     - Optionally: regional_values_all_w_hemi_exclusions.csv (same as above but with hemispheres excluded based on --exclude_hemi)
+    - Note: p-values are not FDR-corrected across atlas regions; significance markers are exploratory.
 
 Note: 
     - Example hex code list (flank arg w/ double quotes): ['#2D67C8', '#27AF2E', '#D32525', '#7F25D3']
@@ -28,21 +29,22 @@ Note:
 
 Usage for Tukey tests:
 ----------------------
-    rstats_summary --groups Saline MDMA Meth --side both [-i <input_pattern>] [-y cell_density | label_density | y axis name] [-div 10000] [-csv CCFv3-2020_regional_summary.csv] [-b ABA] [-s light:white] [-o tukey_plots] [-e pdf] [-eh sample07:R sample12:L] [-v]
+    rstats_summary -g Saline MDMA Meth -s both -i '*__regional_label_densities.csv' -t tukey -y label_density [-b ABA] [-sc light:white] [-eh sample07:R sample12:L] [-v]
 
 Usage for t-tests:
 ------------------
-    rstats_summary --groups Saline MDMA --side both -c Saline [-i <input_pattern>] [-alt two-sided] [-y cell_density | label_density | y axis name] [-div 10000] [-csv CCFv3-2020_regional_summary.csv] [-b ABA] [-s light:white] [-o t-test_plots] [-e pdf] [-eh sample07:R sample12:L] [-v]
+    rstats_summary -g Saline MDMA -s both -i '*__regional_mean.csv' -t ttest -c Saline [-alt two-sided] [-y 'Mean intensity'] [-sc light:white] [-v]
 
 Usage for mean intensity in segmentation mask within each region:
 -----------------------------------------------------------------
-    rstats_summary --groups Saline LPS --side both -i '`*mean_in_seg.csv`' -y 'Mean Iba1-IF in segmentation mask'
+    rstats_summary --groups Saline LPS --side both -i '*mean_in_seg.csv' -y 'Mean Iba1-IF in segmentation mask'
 
 """
 
 import ast
 import os
 from pathlib import Path
+from functools import lru_cache
 import re
 import matplotlib as mpl
 mpl.use("Agg")  # Must be before importing pyplot to suppress error about session managment (not relevant here since we're saving plots, not showing them)
@@ -72,8 +74,10 @@ def parse_args():
     reqs.add_argument('-i', '--input', help="Glob pattern for input CSV files (e.g. '*cell_densities.csv')", required=True, action=SM)
 
     opts = parser.add_argument_group('Optional arguments')
-    opts.add_argument('-c', '--ctrl_group', help="Control group name for t-test or Dunnett's tests", action=SM)  # Does the control need to be specified for a t-test? First group could be the control.
-    opts.add_argument('-alt', '--alternate', help="Number of tails and direction for t-tests or Dunnett's tests ('two-sided' \[default], 'less' [group1 < group2], or 'greater')", default='two-sided', action=SM)
+    opts.add_argument('-c', '--ctrl_group', help="Control group for t-test/Dunnett (default: first group)", action=SM)
+    opts.add_argument('-t', '--test', choices=['auto', 'ttest', 'tukey', 'dunnett'],
+                      default='auto', help='Statistical test. Default: ttest for two groups, Tukey for 3+.', action=SM)
+    opts.add_argument('-alt', '--alternate', help="Alternative for t-tests/Dunnett: two-sided (default), less (treatment < control), or greater (treatment > control).", default='two-sided', action=SM)
     opts.add_argument('-y', '--ylabel', help='Y-axis label (Default: value). cell_density --> Cells*10^4/mm^3 (if -d 10000), label_density --> Label volume (percent), or use custom text', default='value', action=SM)
     opts.add_argument('-d', '--divide', type=float, help='Divide the cell densities by the specified value for plotting (default is None)', default=None, action=SM)
     opts.add_argument('-csv', '--csv_path', help='CSV name or path/name.csv. Default: CCFv3-2020_regional_summary.csv', default='CCFv3-2020_regional_summary.csv', action=SM)
@@ -81,6 +85,8 @@ def parse_args():
     opts.add_argument('-sc', '--symbol_color', help="ABA, #hex_code, Seaborn palette (Default: light:white), or #hex_code list matching # of groups", default='light:white', action=SM)
     opts.add_argument('-o', '--output', help='Output directory for plots (Default: <t-test or tukey>_plots)', action=SM)
     opts.add_argument('-e', '--extension', help='File extension for plots. Choices: pdf (default), svg, eps, tiff, png)', default='pdf', choices=['pdf', 'svg', 'eps', 'tiff', 'png'], action=SM)
+    opts.add_argument('--pool-fallback', choices=['auto', 'mean', 'sum'], default='auto',
+                      help='How to pool metrics lacking support/count denominators. Auto sums count/volume metrics and averages others.', action=SM)
     opts.add_argument('-eh', '--exclude_hemi', help='Exclude one hemisphere for specific samples. Example: --exclude_hemi sample07:R sample12:L', nargs='*', default=[], action=SM)
     opts.add_argument('-S', '--skip-plots', help='Save aggregated data and statistical summaries without saving plots', action='store_true', default=False)
 
@@ -89,46 +95,47 @@ def parse_args():
 
     return parser.parse_args()
 
-# TODO: Dunnett's test. LH/RH averaging via summing counts and volumes before dividing counts by volumes (rather than averaging densities directly). Set up label density quantification.
-# TODO: Adapt this to work for cell counts and label densities. This could also be used for mean IF intensities.
-# TODO: Need a way to handle cases when some data from some samples is from one hemisphere and some from the other. (see filter_csv.py)
-# TODO: Fix plots for when there are > 3 groups (comparison lines are not positioned correctly)
-# TODO: Zip the output directory to save space and make it easier to move around.
+# Regional measurements are combined by Region_ID rather than by input row order.
+# Regional p-values are exploratory: this utility does not apply across-region FDR.
+
+@lru_cache(maxsize=8)
+def _region_metadata(csv_path):
+    path = Path(csv_path)
+    if not path.is_file():
+        path = Path(__file__).parent.parent / 'core' / 'csvs' / path.name
+    return pd.read_csv(path)
+
 
 def get_region_details(region_id, df):
-    # Adjust to account for the unique region IDs.
-    region_row = df[(df["Region_ID"] == region_id) | (df["Region_ID"] == region_id + 20000)].iloc[0]
-    return region_row["Region"], region_row["Abbr"]
+    row = df.loc[df['Region_ID'].eq(region_id)]
+    if row.empty:
+        row = df.loc[df['Region_ID'].eq(region_id + 20000)]
+    if row.empty:
+        raise KeyError(f'Region {region_id} not found in regional data')
+    return row.iloc[0]['Region'], row.iloc[0]['Abbr']
+
 
 def parse_color_argument(color_arg, num_groups, region_id, csv_path):
-    if isinstance(color_arg, str):
-        if color_arg.startswith('[') and color_arg.endswith(']'):
-            # It's a string representation of a list, so evaluate it safely
-            color_list = ast.literal_eval(color_arg)    
-            if len(color_list) != num_groups:
-                raise ValueError(f"The number of colors provided ({len(color_list)}) does not match the number of groups ({num_groups}).")
-            return color_list
-        elif color_arg.startswith('#'):
-            # It's a single hex color, use it for all groups
-            return [color_arg] * num_groups
-        elif color_arg == 'ABA':
-            # Determine the RGB color for bars based on the region_id
-            combined_region_id = region_id if region_id < 20000 else region_id - 20000
-            if csv_path == 'CCFv3-2017_regional_summary.csv' or csv_path == 'CCFv3-2020_regional_summary.csv': 
-                results_df = pd.read_csv(Path(__file__).parent.parent / 'core' / 'csvs' / csv_path) #(Region_ID,ID_Path,Region,Abbr,General_Region,R,G,B)
-            else:
-                results_df = pd.read_csv(csv_path)
-            region_rgb = results_df[results_df['Region_ID'] == combined_region_id][['R', 'G', 'B']]
-            rgb = tuple(region_rgb.iloc[0].values)
-            rgb_normalized = tuple([x / 255.0 for x in rgb])
-            ABA_color = sns.color_palette([rgb_normalized] * num_groups)
-            return ABA_color
-        else:
-            # It's a named seaborn palette
-            return sns.color_palette(color_arg, num_groups)
-    else:
-        # It's already a list (this would be the case for default values or if the input method changes)
-        return color_arg    
+    """Group colors or Allen atlas RGB for the selected anatomical region."""
+    if not isinstance(color_arg, str):
+        return list(color_arg)
+    if color_arg.startswith('[') and color_arg.endswith(']'):
+        colors = ast.literal_eval(color_arg)
+        if len(colors) != num_groups:
+            raise ValueError('Color list length must match the number of groups')
+        return colors
+    if color_arg.startswith('#'):
+        return [color_arg] * num_groups
+    if color_arg == 'ABA':
+        base_id = region_id - 20000 if region_id >= 20000 else region_id
+        table = _region_metadata(csv_path)
+        row = table.loc[table['Region_ID'].eq(base_id), ['R', 'G', 'B']]
+        if row.empty:
+            raise KeyError(f'No Allen RGB color for region {base_id} in {csv_path}')
+        rgb = tuple(float(n) / 255.0 for n in row.iloc[0])
+        return [rgb] * num_groups
+    return sns.color_palette(color_arg, num_groups)
+
 
 def _sample_from_col(col: str) -> str | None:
     """Extract the sample name (e.g., "sample07") from a column name like "Saline_sample07".
@@ -139,8 +146,12 @@ def _sample_from_col(col: str) -> str | None:
     Returns:
         - str or None: the extracted sample name in lowercase (e.g., "sample07") or None if no sample name is found
     """
-    m = col.split('_')[-1] if '_' in col else None
-    return m.lower() if m else None
+    parts = col.split('_')
+    if len(parts) < 2:
+        return None
+    if parts[-1] in {'support', 'numerator', 'denominator'} and len(parts) >= 3:
+        return parts[-2].lower()
+    return parts[-1].lower()
 
 def parse_exclude_hemi(exclude_args: list[str]) -> dict[str, str]:
     """Parse the --exclude_hemi arguments to determine which hemisphere to exclude for specific samples.
@@ -206,194 +217,262 @@ def summarize_significance(test_df, id):
             sig = '*'
         # Determine which group has a higher mean
         meandiff = row['meandiff']
-        higher_group = group2 if meandiff > 0 else group1
+        higher_group = (group2 if meandiff > 0 else group1) if np.isfinite(meandiff) else None
         summary_rows.append({
             'Region_ID': id,
             'Comparison': f'{group1} vs {group2}',
             'p-value': row['p-value'],
+            'n_group1': row.get('n1', np.nan),
+            'n_group2': row.get('n2', np.nan),
+            'mean_diff_group2_minus_group1': row.get('meandiff', np.nan),
             'Higher_Mean_Group': higher_group,
             'Significance': sig
         })
     return pd.DataFrame(summary_rows)
 
-def process_and_plot_data(df, region_id, region_name, region_abbr, side, out_dir, group_columns, test_type, args):
-    """Process the data for a specific region and create a bar plot with statistical comparisons."""
+def _group_vectors(region_df, group_columns, groups):
+    """Finite values only, retaining original group order."""
+    result = {}
+    for group in groups:
+        cols = group_columns[group]
+        vals = pd.to_numeric(region_df[cols].to_numpy().ravel(), errors='coerce')
+        vals = np.asarray(vals, dtype=float)
+        result[group] = vals[np.isfinite(vals)]
+    return result
 
-    # Reshaping the data for plotting
-    reshaped_data = []
-    for prefix in args.groups:
-        for value in df[group_columns[prefix]].values.ravel():
-            reshaped_data.append({'group': prefix, 'value': value})
-    reshaped_df = pd.DataFrame(reshaped_data)
 
-    if not args.skip_plots:
-        # Plotting
-        mpl.rcParams['font.family'] = 'Arial'
-        plt.figure(figsize=(4, 4))
+def _region_tests(group_values, args, test_type):
+    """Test each region; retain rows with NaN if sample sizes are insufficient."""
+    groups = args.groups
+    control = args.ctrl_group or groups[0]
+    if test_type in ('ttest', 'dunnett'):
+        pairs = [(control, g) for g in groups if g != control]
+    else:
+        from itertools import combinations
+        pairs = list(combinations(groups, 2))
 
-        groups = reshaped_df['group'].unique()
-        num_groups = len(groups)
+    rows = []
+    for a, b in pairs:
+        va, vb = group_values[a], group_values[b]
+        rows.append(dict(group1=a, group2=b, n1=len(va), n2=len(vb),
+                         meandiff=float(vb.mean() - va.mean()) if len(va) and len(vb) else np.nan,
+                         **{'p-value': np.nan}))
+    results = pd.DataFrame(rows)
+    if results.empty:
+        return results
 
-        # Parse the color arguments
-        bar_color = parse_color_argument(args.bar_color, num_groups, region_id, args.csv_path)
-        symbol_color = parse_color_argument(args.symbol_color, num_groups, region_id, args.csv_path)
-
-        # Coloring the bars and symbols
-        # ax = sns.barplot(x='group', y='value', data=reshaped_df, errorbar=('se'), capsize=0.1, palette=bar_color, linewidth=2, edgecolor='black')
-        ax = sns.barplot(x='group', y='value', hue='group', data=reshaped_df, errorbar=('se'), capsize=0.1, palette=bar_color, linewidth=2, edgecolor='black', legend=False)
-        sns.stripplot(x='group', y='value', hue='group', data=reshaped_df, palette=symbol_color, alpha=0.5, size=8, linewidth=0.75, edgecolor='black')
-
-        # Calculate y_max and y_min based on the actual plot
-        y_max = ax.get_ylim()[1]
-        y_min = ax.get_ylim()[0]
-        height_diff = (y_max - y_min) * 0.05  # Adjust the height difference as needed
-        y_pos = y_max * 1.05  # Start just above the highest bar
-
-    # Check which test to perform
-    if test_type == 't-test':
-        # Perform t-test for each group against the control group
-        control_data = pd.to_numeric(df[group_columns[args.ctrl_group]].values.ravel(), errors="coerce") # Convert to numeric and coerce errors to NaN (in case there are any non-numeric values)
-        control_data = control_data[~np.isnan(control_data)] # Remove NaN values that may have been introduced by hemisphere exclusions
-
-        test_results = []
-        for prefix in args.groups:
-            if prefix != args.ctrl_group:
-                # other_group_data = df[group_columns[prefix]].values.ravel()
-                other_group_data = pd.to_numeric(df[group_columns[prefix]].values.ravel(), errors="coerce")
-                other_group_data = other_group_data[~np.isnan(other_group_data)]
-
-                t_stat, p_value = ttest_ind(other_group_data, control_data, equal_var=True, alternative=args.alternate) # Switched to equal_var=True and alternative=args.alternate
-                meandiff = np.mean(other_group_data) - np.mean(control_data)
-                # if args.alternate == 'less' and meandiff < 0:
-                #     p_value /= 2  # For one-tailed test, halve the p-value if the alternative is 'less'
-                #     t_stat = -t_stat  # Flip the sign for 'less'
-                # elif args.alternate == 'greater' and meandiff > 0:
-                #     p_value /= 2  # For one-tailed test, halve the p-value if the alternative is 'greater'
-                # elif args.alternate == 'two-sided':
-                #     pass # No change in p value needed for two-sided test
-                # else: # Effect direction not consistent with hypothesis 
-                #     p_value = 1
-                test_results.append({
-                    'group1': args.ctrl_group,
-                    'group2': prefix,
-                    't-stat': t_stat,
-                    'p-value': p_value,
-                    'meandiff': np.mean(other_group_data) - np.mean(control_data)
-                })
-
-        test_results_df = pd.DataFrame(test_results)
-        significant_comparisons = test_results_df[test_results_df['p-value'] < 0.05]
-
-    elif test_type == 'dunnett':
-
-        # Extract the data for the control group and the other groups
-        data = [df[group_columns[prefix]].values.ravel() for prefix in args.groups if prefix != args.ctrl_group]
-        control_data = df[group_columns[args.ctrl_group]].values.ravel()
-
-        # The * operator unpacks the list so that each array is a separate argument, as required by dunnett
-        dunnett_results = dunnett(*data, control=control_data, alternative=args.alternate)
-
-        group2_data = [df[group_columns[prefix]].values.ravel() for prefix in args.groups if prefix != args.ctrl_group]
-
-        # Convert the result to a DataFrame
-        test_results_df = pd.DataFrame({
-            'group1': [args.ctrl_group] * len(dunnett_results.pvalue),
-            'group2': [prefix for prefix in args.groups if prefix != args.ctrl_group],
-            'p-value': dunnett_results.pvalue,
-            'meandiff': np.mean(group2_data, axis=1) - np.mean(control_data) # Calculate the mean difference between each group and the control group
-        })
-        significant_comparisons = test_results_df[test_results_df['p-value'] < 0.05]
-
+    if test_type == 'ttest':
+        for idx, row in results.iterrows():
+            a, b = row['group1'], row['group2']
+            if len(group_values[a]) < 2 or len(group_values[b]) < 2:
+                continue
+            # Difference and one-sided alternative are GROUP2 relative to GROUP1.
+            test = ttest_ind(group_values[b], group_values[a], equal_var=True,
+                             alternative=args.alternate)
+            results.at[idx, 'p-value'] = float(test.pvalue)
     elif test_type == 'tukey':
+        included = [g for g in groups if len(group_values[g]) >= 2]
+        if len(included) < 2:
+            return results
+        values = np.concatenate([group_values[g] for g in included])
+        labels = np.concatenate([np.repeat(g, len(group_values[g])) for g in included])
+        test = pairwise_tukeyhsd(values, labels, alpha=0.05)
+        # Full precision: statsmodels' printed summary rounds p values.
+        for (a, b), p in zip(zip(*test._multicomp.pairindices), test.pvalues):
+            g1, g2 = test.groupsunique[a], test.groupsunique[b]
+            mask = ((results.group1 == g1) & (results.group2 == g2) |
+                    (results.group1 == g2) & (results.group2 == g1))
+            results.loc[mask, 'p-value'] = float(p)
+    elif test_type == 'dunnett':
+        treatment_groups = [g for g in groups if g != control and len(group_values[g]) >= 2]
+        if len(group_values[control]) < 2 or not treatment_groups:
+            return results
+        test = dunnett(*(group_values[g] for g in treatment_groups),
+                       control=group_values[control], alternative=args.alternate)
+        for g, p in zip(treatment_groups, np.atleast_1d(test.pvalue)):
+            results.loc[results.group2.eq(g), 'p-value'] = float(p)
+    else:
+        raise ValueError(f'Unsupported statistical test: {test_type}')
+    return results
 
-        # Conduct Tukey's HSD test
-        values_list = []
-        groups_list = []
-        for prefix in args.groups:
-            vals = pd.to_numeric(df[group_columns[prefix]].values.ravel(), errors="coerce")
-            vals = vals[~np.isnan(vals)]
-            values_list.extend(vals.tolist())
-            groups_list.extend([prefix] * len(vals))
 
-        values = np.array(values_list, dtype=float)
-        groups = np.array(groups_list, dtype=object)
+def process_and_plot_data(df, region_id, region_name, region_abbr, side,
+                          out_dir, group_columns, test_type, args):
+    """Compare groups and optionally plot a single atlas region."""
+    values = _group_vectors(df, group_columns, args.groups)
+    tests = _region_tests(values, args, test_type)
+    if args.skip_plots:
+        return tests
 
-        tukey_results = pairwise_tukeyhsd(values, groups, alpha=0.05)
+    fig, ax = plt.subplots(figsize=(4.5, 4.5))
+    colors = parse_color_argument(args.bar_color, len(args.groups), region_id, args.csv_path)
+    point_colors = parse_color_argument(args.symbol_color, len(args.groups), region_id, args.csv_path)
+    rng = np.random.default_rng(2026)
+    for idx, group in enumerate(args.groups):
+        v = values[group]
+        if not len(v):
+            continue
+        mean = float(v.mean())
+        sem = float(v.std(ddof=1) / np.sqrt(len(v))) if len(v) > 1 else 0.0
+        ax.bar(idx, mean, width=.7, color=colors[idx], edgecolor='black', linewidth=1.7, zorder=1)
+        jitter = rng.uniform(-0.12, 0.12, size=len(v)) if len(v)>1 else np.zeros(1)
+        ax.scatter(idx+jitter, v, s=55, color=point_colors[idx], alpha=0.5,
+                   linewidths=0.75, edgecolors='black', zorder=3)
+        ax.errorbar(idx, mean, yerr=sem, fmt='none', ecolor='black', capsize=5,
+                    capthick=1.7, elinewidth=1.7, zorder=8)
 
-        # Extract significant comparisons from Tukey's results
-        test_results_df = pd.DataFrame(data=tukey_results.summary().data[1:], columns=tukey_results.summary().data[0])
-        test_results_df.rename(columns={'p-adj': 'p-value'}, inplace=True)
-        significant_comparisons = test_results_df[test_results_df['p-value'] < 0.05]
+    all_values = np.concatenate([v for v in values.values() if len(v)]) if any(len(v) for v in values.values()) else np.array([0.])
+    finite_min, finite_max = float(all_values.min()), float(all_values.max())
+    span = finite_max - finite_min
+    step = 0.13 * span if span > 0 else max(abs(finite_max) * .15, .1)
+    bottom = min(finite_min - step * 1.2, 0.0) if finite_min >= 0 else finite_min - step * 1.2
+    top = finite_max + step * 1.5
+    for _, result in tests.iterrows():
+        p = result['p-value']
+        if not np.isfinite(p) or p >= .05:
+            continue
+        x1, x2 = args.groups.index(result['group1']), args.groups.index(result['group2'])
+        ax.plot([x1, x1, x2, x2], [top, top+step/2, top+step/2, top],
+                lw=1.5, color='black', zorder=12)
+        stars = '****' if p < 1e-4 else '***' if p < .001 else '**' if p < .01 else '*'
+        ax.text((x1+x2)/2, top+step*.6, stars, ha='center', weight='bold', fontsize=12, zorder=13)
+        top += step * 1.7
 
-    if not args.skip_plots:
-        # Loop for plotting comparison bars and asterisks
-        for _, row in significant_comparisons.iterrows():
-            group1, group2 = row['group1'], row['group2']
-            x1 = np.where(groups == group1)[0][0]
-            x2 = np.where(groups == group2)[0][0]
+    ax.set_ylim(bottom, top + step * 1.5)
+    ax.set_xlim(-.6, len(args.groups)-.4)
+    ax.set_xticks(range(len(args.groups)))
+    ax.set_xticklabels(args.groups, fontweight='bold')
+    ax.set_xlabel('')
+    if args.ylabel == 'cell_density' and args.divide == 10000:
+        ylabel = r'Cells $\times 10^4$/mm$^3$'
+    elif args.ylabel == 'label_density':
+        ylabel = 'Label volume (%)'
+    else:
+        ylabel = args.ylabel
+    ax.set_ylabel(ylabel, weight='bold')
+    ax.tick_params(axis='both', which='major', width=1.8)
+    ax.spines[['top', 'right']].set_visible(False)
+    ax.spines[['left', 'bottom']].set_linewidth(1.8)
 
-            # Plotting comparison lines
-            plt.plot([x1, x1, x2, x2], [y_pos, y_pos + height_diff, y_pos + height_diff, y_pos], lw=1.5, c='black')
-            
-            # Plotting asterisks based on p-value
-            if row['p-value'] < 0.0001:
-                sig = '****'
-            elif row['p-value'] < 0.001:
-                sig = '***'
-            elif row['p-value'] < 0.01:
-                sig = '**'
+    meta = _region_metadata(args.csv_path)
+    base_id = region_id - 20000 if region_id >= 20000 else region_id
+    record = meta.loc[meta.Region_ID.eq(base_id)]
+    general_region = str(record.iloc[0].General_Region) if not record.empty else 'Other'
+    sig = tests['p-value'].lt(.05).fillna(False).any() if not tests.empty else False
+    prefix = '_sig__' if sig else ''
+    filename = f'{prefix}{general_region}__{base_id}_{region_abbr}_{side}'.replace('/', '-')
+    title = f'{region_name} ({region_abbr}, {side})'
+    ax.set_title(textwrap.fill(title, 42), pad=18)
+    fig.tight_layout()
+    fig.savefig(Path(out_dir) / f'{filename}.{args.extension}')
+    plt.close(fig)
+    return tests
+
+
+def aggregate_regional_csvs(file_list, groups):
+    """Merge by region ID with metadata validation; never align measurements by row order."""
+    keys = ['Region_ID', 'Side', 'ID_Path', 'Region', 'Abbr']
+    aggregate = None
+    sources = {}
+    for path in file_list:
+        df = pd.read_csv(path)
+        if not set(keys).issubset(df.columns):
+            raise ValueError(f'{path}: expected regional metadata columns {keys}')
+        if df.Region_ID.duplicated().any():
+            raise ValueError(f'{path}: duplicate Region_ID values')
+        rename = {}
+        for col in df.columns:
+            if col in keys:
+                continue
+            for group in groups:
+                if col.lower().startswith(group.lower() + '_'):
+                    rename[col] = group + col[len(group):]
+                    break
+        df = df.rename(columns=rename)
+        data_cols = [c for c in df.columns if c not in keys]
+        for col in data_cols:
+            if col in sources:
+                raise ValueError(f'Duplicate sample column {col!r}: {sources[col]} and {path}. Use a more specific -i pattern.')
+            sources[col] = path
+        if aggregate is None:
+            aggregate = df[keys + data_cols].copy()
+        else:
+            # Validate the anatomical identity for each ID present in both sources.
+            common = aggregate[keys].merge(df[keys], on='Region_ID', suffixes=('_old', '_new'))
+            for key in keys[1:]:
+                mismatch = common[f'{key}_old'].astype(str) != common[f'{key}_new'].astype(str)
+                if mismatch.any():
+                    raise ValueError(f'Inconsistent {key} for Region_ID in {path}: '
+                                     f'{common.loc[mismatch, "Region_ID"].tolist()[:8]}')
+            df_new = df.set_index('Region_ID')
+            old = aggregate.set_index('Region_ID')
+            old = old.reindex(old.index.union(df_new.index, sort=False))
+            for key in keys[1:]:
+                old[key] = old[key].combine_first(df_new[key])
+            for col in data_cols:
+                old[col] = df_new[col]
+            aggregate = old.reset_index()
+    if aggregate is None:
+        raise ValueError('No CSV inputs')
+    return aggregate
+
+
+def pool_region_hemispheres(df, group_columns, exclude_map, is_label_density_input, fallback="mean"):
+    """Match LH/RH by base anatomical region ID; pool within each animal."""
+    keys = ['Region_ID', 'Side', 'ID_Path', 'Region', 'Abbr']
+    rh = df[df.Side.astype(str).str.upper().eq('R')].copy()
+    lh = df[df.Side.astype(str).str.upper().eq('L')].copy()
+    rh['_base_id'] = rh.Region_ID.astype(int)
+    lh['_base_id'] = lh.Region_ID.astype(int) - 20000
+    for side, part in [('R',rh), ('L',lh)]:
+        if part._base_id.duplicated().any():
+            raise ValueError(f'Duplicate {side} hemisphere region IDs')
+    rhi, lhi = rh.set_index('_base_id'), lh.set_index('_base_id')
+    ids = rhi.index.union(lhi.index, sort=True)
+    pooled = rhi.reindex(ids)[keys].combine_first(lhi.reindex(ids)[keys])
+    pooled.Region_ID = ids.to_numpy()
+    pooled.Side = 'Pooled'
+    for cols in group_columns.values():
+        for col in cols:
+            sample = _sample_from_col(col)
+            exclusion = exclude_map.get(sample)
+            left = lhi.reindex(ids)[col].astype(float)
+            right = rhi.reindex(ids)[col].astype(float)
+            sup = f'{col}_support'
+            num, den = f'{col}_numerator', f'{col}_denominator'
+            if exclusion in ('L', 'R'):
+                source = rhi if exclusion == 'L' else lhi
+                pooled[col] = right if exclusion == 'L' else left
+                for extra in (sup, num, den):
+                    if extra in df.columns:
+                        pooled[extra] = source.reindex(ids)[extra].astype(float)
+                continue
+            if sup in df.columns:
+                sl = lhi.reindex(ids)[sup].astype(float)
+                sr = rhi.reindex(ids)[sup].astype(float)
+                valid_l = np.isfinite(sl) & (sl > 0) & np.isfinite(left)
+                valid_r = np.isfinite(sr) & (sr > 0) & np.isfinite(right)
+                wl = sl.where(valid_l, 0.0)
+                wr = sr.where(valid_r, 0.0)
+                total = wl + wr
+                pooled[sup] = total
+                pooled[col] = ((left.where(valid_l, 0) * wl +
+                                right.where(valid_r, 0) * wr) / total.replace(0, np.nan))
+            elif num in df.columns and den in df.columns:
+                nl, nr = lhi.reindex(ids)[num].astype(float), rhi.reindex(ids)[num].astype(float)
+                dl, dr = lhi.reindex(ids)[den].astype(float), rhi.reindex(ids)[den].astype(float)
+                valid_l = np.isfinite(nl) & np.isfinite(dl) & (dl > 0)
+                valid_r = np.isfinite(nr) & np.isfinite(dr) & (dr > 0)
+                numerator = nl.where(valid_l, 0) + nr.where(valid_r, 0)
+                denominator = dl.where(valid_l, 0) + dr.where(valid_r, 0)
+                pooled[num], pooled[den] = numerator, denominator
+                multiplier = 100 if is_label_density_input else 1
+                pooled[col] = numerator / denominator.replace(0, np.nan) * multiplier
             else:
-                sig = '*'
-            plt.text((x1 + x2) * .5, y_pos + 1 * height_diff, sig, horizontalalignment='center', size='xx-large', color='black', weight='bold')
-
-            y_pos += 3 * height_diff  # Increment y_pos for the next comparison bar
-
-        # Remove the legend only if it exists
-        if ax.get_legend():
-            ax.get_legend().remove()
-
-        # Format the plot
-        if args.ylabel == 'cell_density' and args.divide == 10000:
-            ax.set_ylabel(r'Cells*10$^{4} $/mm$^{3}$', weight='bold')
-        elif args.ylabel == 'label_density':
-            ax.set_ylabel(r'Label volume (%)', weight='bold')
-        else:
-            ax.set_ylabel(args.ylabel, weight='bold')
-
-        ax.set_xticks(range(len(ax.get_xticklabels())))  # Set ticks based on current tick labels
-        ax.set_xticklabels(ax.get_xticklabels(), weight='bold')
-        ax.tick_params(axis='both', which='major', width=2)
-        ax.spines['top'].set_visible(False)
-        ax.spines['right'].set_visible(False)
-        ax.spines['bottom'].set_linewidth(2)
-        ax.spines['left'].set_linewidth(2)
-        plt.ylim(0, y_pos) # Adjust y-axis limit to accommodate comparison bars
-        ax.set_xlabel('') ### was None
-
-        # Check if there are any significant comparisons (for prepending '_sig__' to the filename)
-        has_significant_results = True if significant_comparisons.shape[0] > 0 else False
-
-        # Extract the general region for the filename (output file name prefix for sorting by region)
-        if args.csv_path == 'CCFv3-2017_regional_summary.csv' or args.csv_path == 'CCFv3-2020_regional_summary.csv': 
-            regional_summary = pd.read_csv(Path(__file__).parent.parent / 'core' / 'csvs' / args.csv_path) #(Region_ID,ID_Path,Region,Abbr,General_Region,R,G,B)
-        else:
-            regional_summary = pd.read_csv(args.csv_path)
-        region_id = region_id if region_id < 20000 else region_id - 20000 # Adjust if left hemi
-        general_region = regional_summary.loc[regional_summary['Region_ID'] == region_id, 'General_Region'].values[0]
-
-        # Format the filename with '_sig__' prefix if there are significant results
-        prefix = '_sig__' if has_significant_results else ''
-        filename = f"{prefix}{general_region}__{region_id}_{region_abbr}_{side}".replace("/", "-") # Replace problematic characters
-
-        # Save the plot for each side or pooled data
-        title = f"{region_name} ({region_abbr}, {side})"
-        wrapped_title = textwrap.fill(title, 42)
-        plt.title(wrapped_title, pad = 20).set_position([.5, 1.05])
-        plt.tight_layout()
-        plt.savefig(f"{out_dir}/{filename}.{args.extension}")
-        plt.close()
-
-    return test_results_df
+                both = pd.concat([left, right], axis=1)
+                pooled[col] = (both.sum(axis=1, min_count=1) if fallback == 'sum'
+                               else both.mean(axis=1, skipna=True))
+    return pooled.reset_index(drop=True)
 
 
 @log_command
@@ -414,48 +493,27 @@ def main():
             print(f"  {samp}: {side}")
         print()
 
-    if len(args.groups) == 2:
-        test_type = 't-test'
-    elif len(args.groups) > 2:
-        test_type = 'tukey'
+    if len(args.groups) < 2:
+        raise ValueError('--groups requires at least two groups')
+    if args.ctrl_group and args.ctrl_group not in args.groups:
+        raise ValueError('--ctrl_group must appear in --groups')
+    if args.divide is not None and args.divide == 0:
+        raise ValueError('--divide must not be zero')
+    test_type = ('ttest' if len(args.groups) == 2 else 'tukey') if args.test == 'auto' else args.test
+    if test_type == 'dunnett' and len(args.groups) < 3:
+        raise ValueError('Dunnett requires at least two treatment groups plus control')
 
     file_list = match_files(args.input)
-
     if not file_list:
-        print(f"\n[red1]No files found matching the pattern '{args.input}'.\n")
+        print(f"\n[red1]No files found matching the pattern {args.input!r}.\n")
         return
     is_label_density_input = any(Path(f).name.endswith('_regional_label_densities.csv') for f in file_list)
-
-    # Aggregate the data for each sample into a single DataFrame. Start with the first file to get the metadata columns, then add the sample columns from each subsequent file.
-    aggregated_df = pd.read_csv(file_list[0]).iloc[:, 0:5].copy()
-
-    column_sources = {}
-    for file_name in file_list:
-        file_df = pd.read_csv(file_name)
-
-        data_cols = [c for c in file_df.columns[5:]]
-
-        rename_map = {}
-        for col in data_cols:
-            for prefix in args.groups:
-                if prefix.lower() in col.lower():
-                    old_prefix = col.split("_")[0]
-                    rename_map[col] = col.replace(old_prefix, prefix)
-                    break
-
-        file_df = file_df.rename(columns=rename_map)
-
-        cols_to_add = [c for c in file_df.columns if c not in aggregated_df.columns[:5]]
-        for col in cols_to_add:
-            if col in column_sources:
-                raise SystemExit(
-                    f"Duplicate sample column {col!r} in:\n"
-                    f"  {column_sources[col]}\n  {file_name}\n"
-                    "Select one measurement and input tag combination using a more specific -i pattern."
-                )
-            column_sources[col] = file_name
-        aggregated_df = pd.concat([aggregated_df, file_df[cols_to_add]], axis=1)
-
+    pool_fallback = args.pool_fallback
+    if pool_fallback == 'auto':
+        count_or_volume = any(re.search(r'regional_(?:cell_counts?|label_volumes?|voxel_counts?)\.csv$',
+                                        Path(f).name, re.IGNORECASE) for f in file_list)
+        pool_fallback = 'sum' if count_or_volume else 'mean'
+    aggregated_df = aggregate_regional_csvs(file_list, args.groups)
 
     # Sort all columns that are not part of the first five by group prefix
     all_data_columns = aggregated_df.columns[5:].tolist()
@@ -520,6 +578,8 @@ def main():
     else:
         suffix = f"_{args.alternate}" # Add suffix to indicate the alternative hypothesis
 
+    # Preserve the original default directory naming for two-group t-tests.
+    folder_test_type = 't-test' if test_type == 'ttest' else test_type
     # Make output directories
     if args.output:
         if args.side == 'both': 
@@ -533,11 +593,11 @@ def main():
             import sys ; sys.exit()
     else:
         if args.side == 'both': 
-            out_dirs = {side: f"{test_type}_plots_{side}{suffix}" for side in ["L", "R", "pooled"]}
+            out_dirs = {side: f"{folder_test_type}_plots_{side}{suffix}" for side in ["L", "R", "pooled"]}
         elif args.side == 'r': 
-            out_dirs = {side: f"{test_type}_plots_{side}{suffix}" for side in ["R"]}
+            out_dirs = {side: f"{folder_test_type}_plots_{side}{suffix}" for side in ["R"]}
         elif args.side == 'l': 
-            out_dirs = {side: f"{test_type}_plots_{side}{suffix}" for side in ["L"]}
+            out_dirs = {side: f"{folder_test_type}_plots_{side}{suffix}" for side in ["L"]}
         else: 
             print("--side should be l, r, or both")
             import sys ; sys.exit()
@@ -570,105 +630,25 @@ def main():
             f"  {available[:10]}"
         )
 
-    # Normalization if needed
-    if args.divide:
-        value_cols_only = [col for cols in group_columns.values() for col in cols]
-        df[value_cols_only] = df[value_cols_only].div(args.divide)
+    # Keep original values for support-weighted and numerator/denominator pooling.
+    value_cols_only = [col for cols in group_columns.values() for col in cols]
 
     if args.side == 'both': 
         # Averaging data across hemispheres and plotting pooled data (DR)
         print(f"\nPlotting and summarizing pooled data for each region...\n")
-        rh_df = df[df['Region_ID'] < 20000]
-        lh_df = df[df['Region_ID'] > 20000]
+        pooled_df = pool_region_hemispheres(df, group_columns, exclude_map, is_label_density_input, fallback=pool_fallback)
+        if args.divide:
+            pooled_df[value_cols_only] = pooled_df[value_cols_only].div(args.divide)
+        all_summaries_pooled = pd.DataFrame()
 
-        # Initialize an empty dataframe to store all summaries
-        all_summaries_pooled = pd.DataFrame() 
-
-        rh_df = rh_df.reset_index(drop=True)
-        lh_df = lh_df.reset_index(drop=True)
-
-        pooled_df = df[['Region_ID', 'Side', 'ID_Path', 'Region', 'Abbr']][df['Region_ID'] < 20000].reset_index(drop=True)
-        pooled_df['Side'] = 'Pooled'
-
-        for prefix in args.groups:
-            for value_col in group_columns[prefix]:
-                samp = _sample_from_col(value_col)
-                ex = exclude_map.get(samp) if samp else None
-
-                lh_value = lh_df[value_col].reset_index(drop=True)
-                rh_value = rh_df[value_col].reset_index(drop=True)
-
-                support_col = f"{value_col}_support"
-                numerator_col = f"{value_col}_numerator"
-                denominator_col = f"{value_col}_denominator"
-
-                # Case 1: mean metrics -> weighted mean by support
-                if support_col in lh_df.columns and support_col in rh_df.columns:
-                    lh_support = lh_df[support_col].reset_index(drop=True)
-                    rh_support = rh_df[support_col].reset_index(drop=True)
-
-                    if ex == "R":
-                        pooled_df[support_col] = lh_support
-                        pooled_df[value_col] = lh_value
-                    elif ex == "L":
-                        pooled_df[support_col] = rh_support
-                        pooled_df[value_col] = rh_value
-                    else:
-                        total_support = lh_support + rh_support
-                        pooled_df[support_col] = total_support
-                        pooled_df[value_col] = np.where(
-                            total_support > 0,
-                            (lh_value * lh_support + rh_value * rh_support) / total_support,
-                            np.nan
-                        )
-
-                # Case 2: density metrics -> recompute from summed numerator and denominator
-                elif numerator_col in lh_df.columns and numerator_col in rh_df.columns and denominator_col in lh_df.columns and denominator_col in rh_df.columns:
-                    lh_num = lh_df[numerator_col].reset_index(drop=True)
-                    rh_num = rh_df[numerator_col].reset_index(drop=True)
-                    lh_den = lh_df[denominator_col].reset_index(drop=True)
-                    rh_den = rh_df[denominator_col].reset_index(drop=True)
-
-                    if ex == "R":
-                        pooled_df[numerator_col] = lh_num
-                        pooled_df[denominator_col] = lh_den
-                    elif ex == "L":
-                        pooled_df[numerator_col] = rh_num
-                        pooled_df[denominator_col] = rh_den
-                    else:
-                        pooled_df[numerator_col] = lh_num + rh_num
-                        pooled_df[denominator_col] = lh_den + rh_den
-
-                    if is_label_density_input:
-                        pooled_df[value_col] = np.where(
-                            pooled_df[denominator_col] > 0,
-                            pooled_df[numerator_col] / pooled_df[denominator_col] * 100,
-                            np.nan
-                        )
-                    else:
-                        pooled_df[value_col] = np.where(
-                            pooled_df[denominator_col] > 0,
-                            pooled_df[numerator_col] / pooled_df[denominator_col],
-                            np.nan
-                        )
-
-                # Fallback
-                else:
-                    if ex == "R":
-                        pooled_df[value_col] = lh_value
-                    elif ex == "L":
-                        pooled_df[value_col] = rh_value
-                    else:
-                        pooled_df[value_col] = (lh_value + rh_value) / 2
-        
         # Save the pooled data to a CSV for reference
         if args.divide:
-            pooled_df.to_csv(f'regional_values_pooled_div{str(int(args.divide))}.csv', index=False)
+            pooled_df.to_csv(f'regional_values_pooled_div{args.divide:g}.csv', index=False)
         else:
             pooled_df.to_csv('regional_values_pooled.csv', index=False)
 
         # Averaging data across hemispheres and plotting pooled data
-        unique_region_ids = df[df["Side"] == "R"]["Region_ID"].unique()
+        unique_region_ids = pooled_df["Region_ID"].unique()
         progress, task_id = initialize_progress_bar(len(unique_region_ids), "Processing regions (pooled)...")
         with Live(progress):
             for region_id in unique_region_ids:
@@ -680,12 +660,13 @@ def main():
                 progress.update(task_id, advance=1)
 
         # Merge with the original CCFv3-2020_regional_summary.csv and write to a new CSV
-        if args.csv_path == 'CCFv3-2017_regional_summary.csv' or args.csv_path == 'CCFv3-2020_regional_summary.csv': 
-            regional_summary = pd.read_csv(Path(__file__).parent.parent / 'core' / 'csvs' / args.csv_path) #(Region_ID,ID_Path,Region,Abbr,General_Region,R,G,B)
-        else:
-            regional_summary = pd.read_csv(args.csv_path)
+        regional_summary = _region_metadata(args.csv_path)
         final_summary_pooled = pd.merge(regional_summary, all_summaries_pooled, on='Region_ID', how='left') 
         final_summary_pooled.to_csv(Path(out_dir) / '__significance_summary_pooled.csv', index=False)
+
+    # Apply optional plotting scale to hemisphere-specific values only after pooling.
+    if args.divide:
+        df[value_cols_only] = df[value_cols_only].div(args.divide)
 
     # Perform analysis and plotting for each hemisphere
     if args.side == 'r':
@@ -714,10 +695,7 @@ def main():
                 progress.update(task_id, advance=1)
 
         # Merge with the original CCFv3-2020_regional_summary.csv and write to a new CSV
-        if args.csv_path == 'CCFv3-2017_regional_summary.csv' or args.csv_path == 'CCFv3-2020_regional_summary.csv': 
-            regional_summary = pd.read_csv(Path(__file__).parent.parent / 'core' / 'csvs' / args.csv_path) #(Region_ID,ID_Path,Region,Abbr,General_Region,R,G,B)
-        else:
-            regional_summary = pd.read_csv(args.csv_path)
+        regional_summary = _region_metadata(args.csv_path)
 
         # Adjust Region_ID for left hemisphere
         if side == "L":
