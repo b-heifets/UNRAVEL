@@ -220,8 +220,17 @@ def apply_fdr_to_tests(df, q=0.05):
     return df
 
 
-DEFAULT_COLORS = ('#2D67C8', '#D32525', '#27AF2E', '#FFD700', '#FF6347', '#8A2BE2')
-
+# DEFAULT_COLORS = ('#2D67C8', '#D32525', '#27AF2E', '#FFD700', '#FF6347', '#8A2BE2')
+DEFAULT_COLORS = (
+    "#0072B2",  # blue
+    "#D55E00",  # vermilion
+    "#009E73",  # bluish green
+    "#CC79A7",  # reddish purple
+    "#E69F00",  # orange
+    "#56B4E9",  # sky blue
+    "#000000",  # black
+    "#F0E442",  # yellow
+)
 
 def _darken_color(color, factor=0.6):
     r, g, b = to_rgb(color)
