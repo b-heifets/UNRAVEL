@@ -15,6 +15,7 @@ import pandas as pd
 from scipy.stats import ttest_ind, dunnett
 from statsmodels.stats.multicomp import pairwise_tukeyhsd
 from statsmodels.stats.multitest import multipletests
+from matplotlib.colors import to_rgb, to_rgba
 
 
 @dataclass
@@ -222,6 +223,11 @@ def apply_fdr_to_tests(df, q=0.05):
 DEFAULT_COLORS = ('#2D67C8', '#D32525', '#27AF2E', '#FFD700', '#FF6347', '#8A2BE2')
 
 
+def _darken_color(color, factor=0.6):
+    r, g, b = to_rgb(color)
+    return (r * factor, g * factor, b * factor)
+
+
 def draw_mean_barplot(ax, df, order, labels, ylabel, symbol_alpha=0.5):
     """Common cluster and region styling: white bars, individual points, top SEM."""
     if not 0 <= symbol_alpha <= 1:
@@ -233,21 +239,23 @@ def draw_mean_barplot(ax, df, order, labels, ylabel, symbol_alpha=0.5):
             raise ValueError(f'No data for group {g}')
         mean = float(np.mean(vals))
         sem = float(np.std(vals, ddof=1) / np.sqrt(len(vals))) if len(vals) > 1 else 0.
-        ax.bar(i, mean, width=.72, color='white', edgecolor='black', linewidth=1.8, zorder=1)
+        color = DEFAULT_COLORS[i % len(DEFAULT_COLORS)]
+        edge = _darken_color(color, 0.58)
+        ax.bar(i, mean, width=.72, color='white', edgecolor='black', linewidth=1.0, zorder=1)
         x = i + (rng.uniform(-.16, .16, len(vals)) if len(vals)>1 else np.zeros(1))
-        ax.scatter(x, vals, s=64, color=DEFAULT_COLORS[i % len(DEFAULT_COLORS)],
-                   edgecolors='black', linewidths=1, alpha=symbol_alpha, zorder=3)
-        ax.errorbar(i, mean, yerr=sem, fmt='none', ecolor='#333333', elinewidth=2,
-                    capsize=5, capthick=2, zorder=8)
+        ax.scatter(x, vals, s=64, facecolors=[to_rgba(color, symbol_alpha)],
+                   edgecolors=[edge], linewidths=1.0, zorder=3)
+        ax.errorbar(i, mean, yerr=sem, fmt='none', ecolor='#333333', elinewidth=1.0,
+                    capsize=5, capthick=1.0, zorder=8)
     ax.set_xticks(np.arange(len(order)))
     ax.set_xticklabels(labels, fontweight='bold')
     ax.set_xlabel('')
     ax.set_ylabel(ylabel, fontweight='bold')
-    ax.tick_params(axis='both', which='major', width=1.7)
+    ax.tick_params(axis='both', which='major', width=1.0)
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
-    ax.spines['bottom'].set_linewidth(1.8)
-    ax.spines['left'].set_linewidth(1.8)
+    ax.spines['bottom'].set_linewidth(1.0)
+    ax.spines['left'].set_linewidth(1.0)
     return ax
 
 
