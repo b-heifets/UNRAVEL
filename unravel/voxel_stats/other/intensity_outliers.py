@@ -5,7 +5,7 @@ Loads .nii.gz images matching pattern, gets the mean intensity of voxels using t
 
 Usage:
 ------ 
-    path/IF_outliers.py -p '<asterisk>.nii.gz' -m path/mask.nii.gz -o means_in_mask_plot.pdf -v
+    path/intensity_outliers.py -p '<asterisk>.nii.gz' -m path/mask.nii.gz -o means_in_mask_plot.pdf -v
 """
 
 import glob

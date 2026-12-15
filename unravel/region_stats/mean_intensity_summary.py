@@ -5,10 +5,10 @@ Usage:
   rmis --order Control Treatment --labels Control Treatment [-mn z] [-t ttest]
   rmis --order Control Drug1 Drug2 --labels Control Drug1 Drug2 -t dunnett -q .05
 
-Reads legacy Region_Intensity/Mean_IF_Intensity CSVs and new
+Reads legacy Region_Intensity/Mean_Intensity CSVs and new
 region_ID/mean_intensity CSVs. Uses -mn/--measure-name or the regional mean
 extraction manifest to name outputs and label plots. Existing rmis and
-rstats_mean_IF_summary command names can point at the compatibility wrapper.
+rstats_mean_intensity_summary command names can point at the compatibility wrapper.
 
 BH-FDR correction combines every region and comparison in the run. It does not
 correct the upstream voxelwise cluster selection and is different from cstats'

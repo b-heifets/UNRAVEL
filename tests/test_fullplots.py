@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as td:
     for group,shift in [('C',0),('T',1.2)]:
         for sample in range(4):
             df=pd.DataFrame({'Region_Intensity':[100000001,100000002],
-                             'Mean_IF_Intensity':[shift+sample*.2, 2+shift*.25+sample*.1]})
+                             'Mean_Intensity':[shift+sample*.2, 2+shift*.25+sample*.1]})
             df.to_csv(d/f'{group}_sample{sample}.csv',index=False)
     old=os.getcwd(); os.chdir(d)
     sys.argv=['rmis','--order','C','T','--labels','Control','Treatment','-mn','z',

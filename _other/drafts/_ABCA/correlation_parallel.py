@@ -30,7 +30,7 @@ from scipy.stats import pearsonr
 from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
 from unravel.core.utils import log_command, match_files
 from unravel.core.img_io import load_nii
-from unravel.region_stats.rstats_mean_IF import calculate_mean_intensity
+from unravel.region_stats.mean_intensity import calculate_mean_intensity
 from unravel.voxel_stats.apply_mask import load_mask
 
 

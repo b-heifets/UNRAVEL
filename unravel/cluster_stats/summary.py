@@ -70,9 +70,9 @@ def parse_args():
     desc.add_argument('-alt', '--alternate', default='two-sided', choices=['two-sided', 'less', 'greater'], action=SM,
                       help='Dunnett alternative (t-tests/Tukey are two-sided). Default: two-sided.')
     desc.add_argument('-m', '--cluster-maps', nargs='*', help='Exact cluster map used for cq; or matching LH and RH maps', action=SM)
-    desc.add_argument('--mean-intensity-dir', '--mean-if-dir', dest='mean_intensity_dir', help='Optional cluster-only cstats_mean_intensity CSV directory (legacy --mean-if-dir also accepted).', action=SM)
-    desc.add_argument('--mean-intensity-map', '--mean-if-map', dest='mean_intensity_map', help='Exact atlas-space cluster map used by cmi if different from the native quantification map.', action=SM)
-    desc.add_argument('--mean-intensity-tag', '--mean-if-tag', dest='mean_intensity_tag', default=None, help='Metric label for atlas-space mean intensity; default inferred from the cmi manifest or folder name.', action=SM)
+    desc.add_argument('--mid', '--mean-intensity-dir', dest='mean_intensity_dir', help='Optional cluster-only cstats_mean_intensity CSV directory.', action=SM)
+    desc.add_argument('--mim', '--mean-intensity-map', dest='mean_intensity_map', help='Exact atlas-space cluster map used by cmi if different from the native quantification map.', action=SM)
+    desc.add_argument('--mit', '--mean-intensity-tag', dest='mean_intensity_tag', default=None, help='Metric label for atlas-space mean intensity; default inferred from the cmi manifest or folder name.', action=SM)
     desc.add_argument('-o', '--descriptive-output', help='Output directory. Default: descriptive/<cluster map>', action=SM)
     desc.add_argument('--anatomy', action='store_true', help='Generate anatomical overlap, tables and 3D model for all supplied IDs')
     desc.add_argument('--anatomy-mirror', action='store_true', help='Mirror a unilateral anatomy map for the 3D model only')

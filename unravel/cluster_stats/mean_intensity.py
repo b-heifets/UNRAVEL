@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 
 """
-Use ``cstats_mean_IF`` (``cmi``) to extract mean voxel intensities (raw IF or z-score) within clusters.
+Use ``cstats_mean_intensity`` (``cmi``) to extract mean voxel intensities (raw intensity or z-score) within clusters.
 
-Specify -mn z for z-scored inputs; -mn IF (default) preserves legacy output naming.
+Specify -mn z for z-scored inputs; -mn intensity (default) preserves legacy output naming.
 
-If an atlas is provided with ``--atlas/-a``, this measures mean IF intensity in each
+If an atlas is provided with ``--atlas/-a``, this measures mean intensity in each
 atlas region within each cluster.
 
 Prereqs:
@@ -27,19 +27,19 @@ Outputs:
         Columns: condition, sample, cluster_ID, region_ID, region, abbr, n_voxels, mean_intensity
 
 Next steps:
-    - cd cluster_mean_IF... or cluster_region_mean_IF...
+    - cd cluster_mean_intensity... or cluster_region_mean_intensity...
     - Concatenate outputs:
         tabular_concat -i '`*`.csv' -a 0 -o concat/concat.csv -v
     - Summarize:
-        cstats_mean_IF_summary --order Control Treatment --labels Control Treatment -t ttest
+        cstats_mean_intensity_summary --order Control Treatment --labels Control Treatment -t ttest
 
 Usage:
 ------
-    cstats_mean_IF -mn z -i path/rev_cluster_index.nii.gz [-ip '`*`.nii.gz'] [-c 1 2 3] [-v]
+    cstats_mean_intensity -mn z -i path/rev_cluster_index.nii.gz [-ip '`*`.nii.gz'] [-c 1 2 3] [-v]
 
 Usage for region means within clusters:
 ---------------------------------------
-    cstats_mean_IF -mn z -i path/rev_cluster_index.nii.gz -a path/atlas.nii.gz [-ip '`*`.nii.gz'] [-c 1 2 3] [-r 10 20 30] [-v]
+    cstats_mean_intensity -mn z -i path/rev_cluster_index.nii.gz -a path/atlas.nii.gz [-ip '`*`.nii.gz'] [-c 1 2 3] [-r 10 20 30] [-v]
 """
 
 import csv
@@ -81,7 +81,7 @@ def parse_args():
     )
     opts.add_argument(
         '-a', '--atlas',
-        help='Optional atlas image. If provided, measure mean IF in each region within each cluster.',
+        help='Optional atlas image. If provided, measure mean intensity in each region within each cluster.',
         action=SM,
     )
     opts.add_argument(
@@ -106,8 +106,8 @@ def parse_args():
     )
     opts.add_argument(
         '-mn', '--measure-name',
-        default='IF', action=SM,
-        help='Short measurement tag for output folders (e.g. z, IF, raw). Default: IF for compatibility.',
+        default='intensity', action=SM,
+        help='Short measurement tag for output folders (e.g. z, intensity, raw). Default: intensity',
     )
 
     general = parser.add_argument_group('General arguments')
