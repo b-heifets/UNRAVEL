@@ -81,8 +81,9 @@ from unravel.core.utils import log_command, verbose_start_msg, verbose_end_msg
 DEFAULT_ATLAS_LUT = "CCFv3-2020_info.csv"
 DEFAULT_REGION_LUT = "CCFv3-2020__regionID_side_IDpath_region_abbr.csv"
 
-# Set Arial as the font
-mpl.rcParams['font.family'] = 'Arial'
+# Prefer Arial, with portable fallbacks.
+mpl.rcParams['font.family'] = 'sans-serif'
+mpl.rcParams['font.sans-serif'] = ['Arial', 'Liberation Sans', 'DejaVu Sans']
 
 
 def parse_args():
@@ -447,15 +448,18 @@ def plot_heatmap(summary, order, labels, ylabel, output):
     means = summary[[f'mean_{safe_col_name(group)}' for group in order]].copy()
     means.columns = labels
     centered = means.sub(means.mean(axis=1), axis=0)
-    row_labels = summary['cluster_ID'].map(lambda cid: f'Cluster {cid}')
+    row_labels = summary['cluster_ID'].astype(str)
+    row_axis_label = 'Cluster ID'
     if 'region_ID' in summary:
         regions = summary['region_ID'].astype(str)
         if 'abbr' in summary:
             regions = summary['abbr'].fillna('').astype(str)
             regions = regions.where(regions.eq(''), regions + ' | ') + summary['region_ID'].astype(str)
         row_labels += ' | ' + regions
+        row_axis_label = 'Cluster ID | Region'
     elif 'dominant_abbr' in summary:
-        row_labels += summary['dominant_abbr'].fillna('').map(lambda a: f' | {a}' if a else '')
+        row_labels += ' | ' + summary['dominant_abbr'].fillna('Unlabeled').replace('', 'Unlabeled')
+        row_axis_label = 'Cluster ID | Region'
     centered.index = row_labels
 
     # Use a common symmetric color scale across pages, not per-row z-scores.
@@ -469,13 +473,13 @@ def plot_heatmap(summary, order, labels, ylabel, output):
                                              max(2.8, 0.30 * len(page) + 1.6)))
             sns.heatmap(page, cmap='RdBu_r', center=0, vmin=-limit, vmax=limit,
                         mask=page.isna(), linewidths=0.25, linecolor='white',
-                        cbar_kws={'label': f'{ylabel} (group-centered)'},
+                        cbar_kws={'label': f'{ylabel} (row-centered)'},
                         xticklabels=True, yticklabels=True, ax=ax)
             ax.set_xlabel('')
-            ax.set_ylabel('')
-            ax.tick_params(axis='x', rotation=30)
+            ax.set_ylabel(row_axis_label)
+            plt.setp(ax.get_xticklabels(), rotation=30, ha='right', rotation_mode='anchor')
             ax.tick_params(axis='y', rotation=0)
-            ax.set_title('Group means relative to the mean across groups')
+            ax.set_title('Group means centered within each row')
             fig.tight_layout()
             pdf.savefig(fig, bbox_inches='tight')
             plt.close(fig)
@@ -819,8 +823,8 @@ def plot_data(
 
     if region_id is None:
         title = f"Cluster: {cluster_id}"
-        if anatomy is not None and anatomy.get("top_regions"):
-            title += " | " + anatomy["top_regions"]
+        if anatomy is not None:
+            title += "\n" + (anatomy.get("top_regions") or "No labeled atlas overlap")
         file_stem = f"cluster_{cluster_id}"
     else:
         if region_abbr:
@@ -831,7 +835,7 @@ def plot_data(
             title = f"Cluster: {cluster_id}, Region: {region_id}"
             file_stem = f"cluster_{cluster_id}_region_{region_id}"
 
-    wrapped_title = textwrap.fill(title, 42)
+    wrapped_title = "\n".join(textwrap.fill(line, 42) for line in title.splitlines())
     plt.title(wrapped_title)
     plt.tight_layout()
 
@@ -910,8 +914,11 @@ def main():
                                   load_region_lut(args.lut or DEFAULT_ATLAS_LUT),
                                   all_df['cluster_ID'].unique())
         print(f'Anatomy: {cluster_index} | {args.atlas}')
+        print(f'Anatomical labels available for {anatomy["dominant_abbr"].notna().sum()}/{len(anatomy)} clusters.')
     elif not has_regions and args.cluster_index:
         raise ValueError('--cluster-index requires --atlas or $ATLAS.')
+    elif not has_regions:
+        print('[yellow]No atlas supplied; cluster anatomy omitted. Use -a ATLAS or export ATLAS.[/yellow]')
 
     if has_regions:
         pairs_to_process = (
