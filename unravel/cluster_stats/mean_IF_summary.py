@@ -29,6 +29,7 @@ Note:
     - Whole-cluster anatomy uses --atlas or $ATLAS and the cluster map in the cmi manifest.
     - Use --cluster-index if the original map was moved or no manifest is available.
     - Region percentages refer to the entire original cluster, not just atlas-labeled voxels.
+    - Anatomy legends use LUT RGB colors; heatmap label colors are darkened if needed for legibility.
     - --atlas annotates whole clusters; it does not split fluorescence measurements.
 
 Usage for cluster-only t-tests:
@@ -60,10 +61,12 @@ import matplotlib as mpl
 mpl.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.patches import Patch
 from itertools import combinations
 import numpy as np
 import json
 import os
+import re
 import pandas as pd
 import seaborn as sns
 import textwrap
@@ -206,6 +209,20 @@ def resolve_lut_path(lut):
     raise FileNotFoundError(f"Could not find LUT CSV: {lut}")
 
 
+def parse_region_color(value):
+    """Read an RGB triplet or hexadecimal color; missing/invalid values stay empty."""
+    if pd.isna(value):
+        return None
+    value = str(value).strip()
+    match = re.fullmatch(r'rgb\(\s*(\d+(?:\.0+)?)\s*,\s*(\d+(?:\.0+)?)\s*,\s*(\d+(?:\.0+)?)\s*\)', value, re.I)
+    if match:
+        rgb = np.array([float(v) for v in match.groups()])
+        return mpl.colors.to_hex(rgb / 255) if np.all(rgb <= 255) else None
+    if re.fullmatch(r'#?[0-9a-fA-F]{6}', value):
+        return '#' + value.lstrip('#').lower()
+    return None
+
+
 def load_region_lut(lut):
     """Load optional region LUT."""
     lut_path = resolve_lut_path(lut)
@@ -223,7 +240,16 @@ def load_region_lut(lut):
                      ('abbreviation', 'Abbr'), ('general_region', 'General_region')]:
         if new not in df and old in df:
             df = df.rename(columns={old: new})
-    cols = ['Region_ID', 'Region', 'Abbr', 'General_region']
+    # The bundled CCFv3 info table uses sunburst = "rgb(r,g,b)".
+    colors = pd.Series(None, index=df.index, dtype=object)
+    for col in ('sunburst', 'color_hex_triplet', 'RGB', 'rgb'):
+        if col in df:
+            colors = colors.combine_first(df[col].map(parse_region_color))
+    if {'R', 'G', 'B'} <= set(df.columns):
+        colors = colors.combine_first(df[['R', 'G', 'B']].apply(
+            lambda row: parse_region_color(f'rgb({row.R},{row.G},{row.B})'), axis=1))
+    df['Color'] = colors
+    cols = ['Region_ID', 'Region', 'Abbr', 'General_region', 'Color']
     df = df.reindex(columns=cols)
     df['Region_ID'] = pd.to_numeric(df['Region_ID'], errors='coerce')
     return df.dropna(subset=['Region_ID']).drop_duplicates('Region_ID')
@@ -303,19 +329,25 @@ def cluster_anatomy(cluster_index, atlas_path, lut, ids):
                    atlas_labeled_percent=100 * sum(overlaps.values()) / volume,
                    cog_x_vox=cog[0], cog_y_vox=cog[1], cog_z_vox=cog[2],
                    dominant_region_ID=None, dominant_region=None, dominant_abbr=None,
-                   dominant_region_percent=None, general_region=None, top_regions='')
-        top = []
+                   dominant_region_percent=None, general_region=None, top_regions='',
+                   dominant_color=None, top_region_colors='')
+        top, colors = [], []
         for i, (rid, rv) in enumerate(ranked[:4]):
             info = lookup.get(rid, {})
             abbr = info.get('Abbr')
             abbr = str(abbr) if pd.notna(abbr) and str(abbr) else f'ID {rid}'
             pct = 100 * rv / volume
             top.append(f'{abbr} ({pct:.1f}%)')
+            color = info.get('Color')
+            color = color if pd.notna(color) else '#808080'
+            colors.append(color)
             if i == 0:
                 row.update(dominant_region_ID=int(rid), dominant_region=info.get('Region'),
                            dominant_abbr=abbr, dominant_region_percent=pct,
-                           general_region=info.get('General_region'))
+                           general_region=info.get('General_region'),
+                           dominant_color=info.get('Color'))
         row['top_regions'] = '; '.join(top)
+        row['top_region_colors'] = '; '.join(colors)
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -440,7 +472,25 @@ def group_summary(df, order, id_cols, region_lut=None):
         info = [get_region_info(r, region_lut) for r in wide['region_ID']]
         wide.insert(len(id_cols), 'region', [name for name, _ in info])
         wide.insert(len(id_cols) + 1, 'abbr', [abbr for _, abbr in info])
+        wide['region_color'] = wide['region_ID'].map(region_lut.set_index('Region_ID')['Color'])
     return wide
+
+
+def color_heatmap_ticklabels(ax, rows):
+    """Color complete row labels, retaining contrast against a white background."""
+    column = 'region_color' if 'region_ID' in rows else 'dominant_color'
+    if column not in rows:
+        return
+    for tick, color in zip(ax.get_yticklabels(), rows[column]):
+        if pd.isna(color):
+            continue
+        rgb = np.array(mpl.colors.to_rgb(color))
+        # Keep the original hue; darken only when needed for readable text.
+        while np.dot(np.where(rgb <= .04045, rgb / 12.92,
+                              ((rgb + .055) / 1.055)**2.4),
+                     [.2126, .7152, .0722]) > 1.05 / 4.5 - .05:
+            rgb *= .95
+        tick.set_color(rgb)
 
 
 def plot_heatmap(summary, order, labels, ylabel, output):
@@ -455,11 +505,11 @@ def plot_heatmap(summary, order, labels, ylabel, output):
         if 'abbr' in summary:
             regions = summary['abbr'].fillna('').astype(str)
             regions = regions.where(regions.eq(''), regions + ' | ') + summary['region_ID'].astype(str)
-        row_labels += ' | ' + regions
-        row_axis_label = 'Cluster ID | Region'
+        row_labels += ': ' + regions
+        row_axis_label = 'Cluster ID / Region'
     elif 'dominant_abbr' in summary:
-        row_labels += ' | ' + summary['dominant_abbr'].fillna('Unlabeled').replace('', 'Unlabeled')
-        row_axis_label = 'Cluster ID | Region'
+        row_labels += ': ' + summary['dominant_abbr'].fillna('Unlabeled').replace('', 'Unlabeled')
+        row_axis_label = 'Cluster ID / Region'
     centered.index = row_labels
 
     # Use a common symmetric color scale across pages, not per-row z-scores.
@@ -479,6 +529,7 @@ def plot_heatmap(summary, order, labels, ylabel, output):
             ax.set_ylabel(row_axis_label)
             plt.setp(ax.get_xticklabels(), rotation=30, ha='right', rotation_mode='anchor')
             ax.tick_params(axis='y', rotation=0)
+            color_heatmap_ticklabels(ax, summary.iloc[start:start + len(page)])
             ax.set_title('Group means centered within each row')
             fig.tight_layout()
             pdf.savefig(fig, bbox_inches='tight')
@@ -733,6 +784,26 @@ def summarize_pair(
 
     return test_df
 
+def add_cluster_anatomy_legend(ax, anatomy):
+    """Add a small, frameless legend above the plotting area, not over the data."""
+    if anatomy is None:
+        return None
+    labels = (anatomy.get('top_regions') or '').split('; ')
+    if not labels[0]:
+        ax.set_title('No labeled atlas overlap', fontsize=9, pad=5)
+        return None
+    colors = (anatomy.get('top_region_colors') or '').split('; ')
+    handles = [Patch(facecolor=colors[i] if i < len(colors) and colors[i] else '#808080',
+                     edgecolor='0.3', linewidth=.4, label=label)
+               for i, label in enumerate(labels)]
+    # Two columns keep longer region names and percentages within a narrow plot.
+    ncol = 1 if max(map(len, labels)) > 23 else min(2, len(labels))
+    return ax.legend(handles=handles, loc='lower center', bbox_to_anchor=(.5, 1.015),
+                     ncol=ncol, frameon=False, fontsize=8, handlelength=.9,
+                     handletextpad=.45, columnspacing=1.0, labelspacing=.25,
+                     borderaxespad=0)
+
+
 def plot_data(
     all_df,
     cluster_id,
@@ -823,8 +894,6 @@ def plot_data(
 
     if region_id is None:
         title = f"Cluster: {cluster_id}"
-        if anatomy is not None:
-            title += "\n" + (anatomy.get("top_regions") or "No labeled atlas overlap")
         file_stem = f"cluster_{cluster_id}"
     else:
         if region_abbr:
@@ -836,8 +905,18 @@ def plot_data(
             file_stem = f"cluster_{cluster_id}_region_{region_id}"
 
     wrapped_title = "\n".join(textwrap.fill(line, 42) for line in title.splitlines())
-    plt.title(wrapped_title)
-    plt.tight_layout()
+    fig = ax.figure
+    if anatomy is not None and region_id is None:
+        add_cluster_anatomy_legend(ax, anatomy)
+        # Reserve a separate line for the title and extra height for legend rows.
+        n_entries = len((anatomy.get('top_regions') or '').split('; '))
+        fig.set_size_inches(4, 4.35 + .13 * n_entries)
+        heading = fig.suptitle(wrapped_title, fontweight='bold', fontsize=12, y=.99)
+        fig.tight_layout(rect=(0, 0, 1, .94))
+        heading.set_x(ax.get_position().x0 + ax.get_position().width / 2)
+    else:
+        ax.set_title(wrapped_title, fontweight='bold')
+        fig.tight_layout()
 
     file_prefix = "_" if not significant_comparisons.empty else ""
     plt.savefig(output_folder / f"{file_prefix}{file_stem}.pdf")
@@ -915,6 +994,8 @@ def main():
                                   all_df['cluster_ID'].unique())
         print(f'Anatomy: {cluster_index} | {args.atlas}')
         print(f'Anatomical labels available for {anatomy["dominant_abbr"].notna().sum()}/{len(anatomy)} clusters.')
+        if not anatomy['dominant_color'].notna().any():
+            print('[yellow]No region RGB values found in LUT; using gray legend swatches and black heatmap labels.[/yellow]')
     elif not has_regions and args.cluster_index:
         raise ValueError('--cluster-index requires --atlas or $ATLAS.')
     elif not has_regions:
