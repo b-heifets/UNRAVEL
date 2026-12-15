@@ -477,15 +477,25 @@ def group_summary(df, order, id_cols, region_lut=None):
 
 
 def readable_anatomy_color(color):
-    """Maintain atlas hue while ensuring readable text on white."""
+    """Keep original atlas RGB; darken only exceptionally pale text on white.
+
+    Most atlas colors remain unchanged. Only colors with relative luminance
+    above 0.70 (e.g. pale cerebellar yellows) are adjusted, and then only to
+    luminance 0.48. Legend swatches always retain the original atlas RGB.
+    """
     try:
         rgb = np.asarray(mpl.colors.to_rgb(color), dtype=float)
     except (ValueError, TypeError):
         return '#333333'
-    while np.dot(np.where(rgb <= .04045, rgb / 12.92,
-                          ((rgb + .055) / 1.055)**2.4),
-                 [.2126, .7152, .0722]) > .18:
-        rgb *= .94
+
+    def luminance(v):
+        linear = np.where(v <= .04045, v / 12.92, ((v + .055) / 1.055)**2.4)
+        return float(np.dot(linear, [.2126, .7152, .0722]))
+
+    if luminance(rgb) <= .70:
+        return color  # Exact, unmodified atlas RGB for ordinary regions.
+    while luminance(rgb) > .48:
+        rgb *= .97
     return mpl.colors.to_hex(rgb)
 
 
@@ -497,13 +507,8 @@ def color_heatmap_ticklabels(ax, rows):
     for tick, color in zip(ax.get_yticklabels(), rows[column]):
         if pd.isna(color):
             continue
-        rgb = np.array(mpl.colors.to_rgb(color))
-        # Keep the original hue; darken only when needed for readable text.
-        while np.dot(np.where(rgb <= .04045, rgb / 12.92,
-                              ((rgb + .055) / 1.055)**2.4),
-                     [.2126, .7152, .0722]) > 1.05 / 4.5 - .05:
-            rgb *= .95
-        tick.set_color(rgb)
+        # Match subtitle colors: preserve original RGB unless exceptionally pale.
+        tick.set_color(readable_anatomy_color(color))
 
 
 def plot_heatmap(summary, order, labels, ylabel, output):
@@ -677,7 +682,7 @@ def add_significance_bars(ax, significant_comparisons, groups, y_min, y_max):
         ax.plot(
             [x1, x1, x2, x2],
             [y_pos, y_pos + height_diff, y_pos + height_diff, y_pos],
-            lw=1.5,
+            lw=1.0,
             c="black",
         )
 
@@ -686,7 +691,7 @@ def add_significance_bars(ax, significant_comparisons, groups, y_min, y_max):
             y_pos + 0.8 * height_diff,
             significance_label(row["p-adj"]),
             horizontalalignment="center",
-            size="xx-large",
+            size=12,
             color="black",
             weight="bold",
         )
@@ -736,24 +741,81 @@ def summarize_pair(
 
     return test_df
 
-def add_cluster_anatomy_legend(ax, anatomy):
-    """Add a small, frameless legend above the plotting area, not over the data."""
+def style_cluster_mean_axes(ax):
+    """Use the point-outline thickness for bars, SEM, axes, and tick marks.
+
+    Apply locally to cmis plots to avoid changing rmis or other callers of
+    the shared draw_mean_barplot() function.
+    """
+    for patch in ax.patches:
+        patch.set_linewidth(1.0)
+    for line in ax.lines:  # SEM caps
+        line.set_linewidth(1.0)
+    for collection in ax.collections:  # SEM stems and scatter point outlines
+        collection.set_linewidth(1.0)
+    for name in ('left', 'bottom'):
+        ax.spines[name].set_linewidth(1.0)
+    ax.tick_params(axis='both', which='major', width=1.0, length=3.5)
+
+
+def add_cluster_anatomy_legend(ax, anatomy, *, figure_y=None):
+    """Draw original atlas-color legend, optionally in the compact figure header."""
     if anatomy is None:
         return None
-    labels = (anatomy.get('top_regions') or '').split('; ')
-    if not labels[0]:
-        ax.set_title('No labeled atlas overlap', fontsize=9, pad=5)
+    labels = [label for label in (anatomy.get('top_regions') or '').split('; ') if label]
+    if not labels:
         return None
     colors = (anatomy.get('top_region_colors') or '').split('; ')
     handles = [Patch(facecolor=colors[i] if i < len(colors) and colors[i] else '#808080',
                      edgecolor='0.3', linewidth=.4, label=label)
                for i, label in enumerate(labels)]
-    # Two columns keep longer region names and percentages within a narrow plot.
     ncol = 1 if max(map(len, labels)) > 23 else min(2, len(labels))
-    return ax.legend(handles=handles, loc='lower center', bbox_to_anchor=(.5, 1.025),
-                     ncol=ncol, frameon=False, fontsize=8, handlelength=.9,
-                     handletextpad=.45, columnspacing=1.0, labelspacing=.25,
-                     borderaxespad=0)
+    kwargs = dict(ncol=ncol, frameon=False, fontsize=8, handlelength=.9,
+                  handletextpad=.45, columnspacing=1.0, labelspacing=.25,
+                  borderaxespad=0)
+    if figure_y is not None:
+        return ax.figure.legend(handles=handles, loc='upper center',
+                                bbox_to_anchor=(.57, figure_y), **kwargs)
+    return ax.legend(handles=handles, loc='lower center',
+                     bbox_to_anchor=(.5, 1.025), **kwargs)
+
+
+def layout_cluster_anatomy_header(fig, ax, wrapped_title, anatomy):
+    """Place title/subtitle/legend tightly above enlarged plotting axes.
+
+    Header spacing is specified in inches so it remains stable for multi-line
+    anatomical subtitles or legends with more than one row.
+    """
+    general_name = anatomy.get('general_region')
+    if not isinstance(general_name, str) or not general_name:
+        general_name = anatomy.get('dominant_region') or 'Unlabeled'
+    subtitle = textwrap.fill(general_name, 46)
+    general_color = (anatomy.get('general_region_color') or
+                     anatomy.get('dominant_color') or '#333333')
+    general_color = readable_anatomy_color(general_color)
+
+    title_lines = wrapped_title.count('\n') + 1
+    subtitle_lines = subtitle.count('\n') + 1
+    entries = [label for label in (anatomy.get('top_regions') or '').split('; ') if label]
+    ncol = (1 if max(map(len, entries)) > 23 else min(2, len(entries))) if entries else 0
+    legend_rows = (len(entries) + ncol - 1) // ncol if entries else 0
+    height = (4.05 + .21 * (title_lines - 1) + .18 * (subtitle_lines - 1)
+              + .21 * max(0, legend_rows - 1))
+    fig.set_size_inches(4.55, height)
+
+    title_top = height - .08
+    subtitle_top = title_top - .21 * title_lines - .025
+    legend_top = subtitle_top - .18 * subtitle_lines - .02
+    axes_top = legend_top - (.205 * legend_rows + .035 if entries else .075)
+
+    fig.subplots_adjust(left=.168, right=.972, bottom=.52 / height,
+                        top=axes_top / height)
+    fig.text(.57, title_top / height, wrapped_title, ha='center', va='top',
+             fontweight='bold', fontsize=12)
+    fig.text(.57, subtitle_top / height, subtitle, ha='center', va='top',
+             fontsize=9.2, fontweight='medium', color=general_color)
+    add_cluster_anatomy_legend(ax, anatomy,
+                               figure_y=legend_top / height if entries else None)
 
 
 def plot_data(
@@ -792,8 +854,9 @@ def plot_data(
     selected_colors = predefined_colors[:len(order)]
     group_colors = dict(zip(order, selected_colors))
 
-    fig, ax = plt.subplots(figsize=(4.4, 4.4))
+    fig, ax = plt.subplots(figsize=(4.4, 4.1))
     draw_mean_barplot(ax, df, order, labels, ylabel, symbol_alpha=symbol_alpha)
+    style_cluster_mean_axes(ax)
 
     y_max = df["mean_intensity"].max()
     y_min = df["mean_intensity"].min()
@@ -809,7 +872,9 @@ def plot_data(
         y_max,
     )
 
-    plt.ylim(y_min - 2 * height_diff, y_pos + 2 * height_diff)
+    # Use modest data-space padding; large fixed margins leave unused space.
+    ax.set_ylim(y_min - .9 * height_diff,
+                max(y_max + 1.3 * height_diff, y_pos - .85 * height_diff))
 
     output_folder = Path(f"cluster_region_mean_{measure_name}_summary" if region_id is not None else f"cluster_mean_{measure_name}_summary")
     output_folder.mkdir(parents=True, exist_ok=True)
@@ -830,22 +895,7 @@ def plot_data(
 
     wrapped_title = "\n".join(textwrap.fill(line, 42) for line in title.splitlines())
     if anatomy is not None and region_id is None:
-        # Fixed header stack: title, full-name subtitle, compact anatomy legend,
-        # then the plot. Avoid tight_layout expanding the empty gap between them.
-        general_name = anatomy.get('general_region')
-        general_color = anatomy.get('general_region_color') or anatomy.get('dominant_color') or '#333333'
-        if not isinstance(general_name, str) or not general_name:
-            general_name = anatomy.get('dominant_region') or 'Unlabeled'
-        # Use the same hue, darkened when needed for legibility on white.
-        general_color = readable_anatomy_color(general_color)
-        n_entries = len([x for x in (anatomy.get('top_regions') or '').split('; ') if x])
-        legend_rows = (n_entries + 1) // 2
-        fig.set_size_inches(4.8, 4.6 + max(0, legend_rows - 2) * .14)
-        ax.figure.subplots_adjust(left=.19, right=.96, bottom=.16, top=.73 - max(0, legend_rows - 2) * .035)
-        fig.text(.575, .985, wrapped_title, ha='center', va='top', fontweight='bold', fontsize=12)
-        fig.text(.575, .917, textwrap.fill(general_name, 46), ha='center', va='top',
-                 fontsize=9.2, fontweight='medium', color=general_color)
-        add_cluster_anatomy_legend(ax, anatomy)
+        layout_cluster_anatomy_header(fig, ax, wrapped_title, anatomy)
     else:
         ax.set_title(wrapped_title, fontweight='bold')
         fig.tight_layout()
