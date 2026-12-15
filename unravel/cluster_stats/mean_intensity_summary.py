@@ -33,6 +33,7 @@ Note:
     - Region percentages refer to the entire original cluster, not just atlas-labeled voxels.
     - Anatomy legends use LUT RGB colors; heatmap label colors are darkened if needed for legibility.
     - --atlas annotates whole clusters; it does not split fluorescence measurements.
+    - Use -j 4 to render individual PDFs concurrently in separate processes.
 
 Usage for cluster-only t-tests:
 -------------------------------
@@ -65,6 +66,8 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.patches import Patch
 from itertools import combinations
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 import numpy as np
 import json
 import os
@@ -178,6 +181,11 @@ def parse_args():
                       help='Atlas for whole-cluster anatomy. Default: $ATLAS if set.')
     opts.add_argument('--cluster-index', action=SM,
                       help='Cluster index for anatomy. Default: source from mean_intensity_manifest.json (or legacy mean_IF_manifest.json).')
+
+    opts.add_argument(
+        '-j', '--jobs', type=int, default=1, action=SM,
+        help='Parallel worker processes for individual PDF plots. Default: 1 (serial); try -j 4 for many clusters.',
+    )
 
     general = parser.add_argument_group('General arguments')
     general.add_argument('-v', '--verbose', help='Increase verbosity. Default: False.', action='store_true', default=False)
@@ -847,11 +855,13 @@ def plot_data(
     anatomy=None,
     measure_name="intensity",
     fdr_results=None,
+    precomputed_test_df=None,
 ):
-    """Plot data and return stats for one cluster or cluster-region pair."""
+    """Plot one ROI, reusing precomputed tests when supplied."""
     df = get_pair_df(all_df, cluster_id, region_id)
     df = prepare_plot_df(df, order, labels)
-    test_df = run_stats(df, order, test_type, alt)
+    test_df = (precomputed_test_df.copy() if precomputed_test_df is not None
+               else run_stats(df, order, test_type, alt))
     if fdr_results is not None:
         # When -q was requested, annotate cluster plots with adjusted results.
         test_df = fdr_results.copy()
@@ -932,6 +942,21 @@ def plot_data(
     return test_df
 
 
+def _render_precomputed_plot(job):
+    """Render one PDF in its own process; no Matplotlib artists cross workers."""
+    (roi_df, stats_df, cluster_id, region_id, order, labels, test_type,
+     alternate, ylabel, region_lut, symbol_alpha, measure, anatomy, use_fdr) = job
+    plot_data(
+        roi_df, cluster_id, region_id=region_id, order=order, labels=labels,
+        test_type=test_type, alt=alternate, ylabel=ylabel,
+        region_lut=region_lut, symbol_alpha=symbol_alpha,
+        measure_name=measure, anatomy=anatomy,
+        precomputed_test_df=stats_df,
+        fdr_results=stats_df if use_fdr else None,
+    )
+    return cluster_id, region_id
+
+
 @log_command
 def main():
     install()
@@ -962,6 +987,9 @@ def main():
     
     if args.symbol_alpha < 0 or args.symbol_alpha > 1:
         raise ValueError("--symbol_alpha must be between 0 and 1.")
+
+    if args.jobs < 1:
+        raise ValueError('--jobs must be at least 1.')
 
     print(f"\n[bold]CSVs in the working dir to process (the first word defines the groups):\n")
     for filename in os.listdir():
@@ -1001,49 +1029,33 @@ def main():
     elif not has_regions:
         print('[yellow]No atlas supplied; cluster anatomy omitted. Use -a ATLAS or export ATLAS.[/yellow]')
 
-    if has_regions:
-        pairs_to_process = (
-            all_df[["cluster_ID", "region_ID"]]
-            .drop_duplicates()
-            .sort_values(["cluster_ID", "region_ID"])
-        )
-    else:
-        pairs_to_process = (
-            all_df[["cluster_ID"]]
-            .drop_duplicates()
-            .sort_values("cluster_ID")
-        )
-        pairs_to_process["region_ID"] = None
-
-    test_df_all = pd.DataFrame()
-
-    for _, pair in pairs_to_process.iterrows():
-        cluster_id = int(pair["cluster_ID"])
-        region_id = int(pair["region_ID"]) if has_regions else None
+    # Group once rather than scanning the entire dataset for each ROI.
+    # Accumulate statistical tables in a list; repeated pd.concat is quadratic.
+    id_cols = ['cluster_ID'] + (['region_ID'] if has_regions else [])
+    roi_jobs = []
+    stats_tables = []
+    for key, roi_df in all_df.groupby(id_cols, sort=True):
+        keys = key if isinstance(key, tuple) else (key,)
+        cluster_id = int(keys[0])
+        region_id = int(keys[1]) if has_regions else None
 
         if args.verbose:
-            if has_regions:
-                print(f"Summarizing cluster {cluster_id}, region {region_id}")
-            else:
-                print(f"Summarizing cluster {cluster_id}")
+            print(f'Summarizing cluster {cluster_id}' +
+                  (f', region {region_id}' if has_regions else ''))
 
         test_df = summarize_pair(
-            all_df,
-            cluster_id,
-            region_id=region_id,
-            order=args.order,
-            labels=args.labels,
-            test_type=test_type,
-            alt=args.alternate,
+            roi_df, cluster_id, region_id=region_id, order=args.order,
+            labels=args.labels, test_type=test_type, alt=args.alternate,
             region_lut=region_lut,
         )
+        roi_jobs.append((cluster_id, region_id, roi_df))
+        stats_tables.append(test_df)
 
-        test_df_all = pd.concat([test_df_all, test_df], ignore_index=True)
+    test_df_all = pd.concat(stats_tables, ignore_index=True)
 
     if args.q is not None:
         test_df_all = apply_fdr_to_tests(test_df_all, args.q)
 
-    id_cols = ["cluster_ID"] + (["region_ID"] if has_regions else [])
     optional_region_cols = [col for col in ["region", "abbr"] if col in test_df_all.columns]
     stats_cols = [
         "group1",
@@ -1100,34 +1112,42 @@ def main():
         )
 
     if not args.skip_plots:
-        anatomy_by_id = anatomy.set_index('cluster_ID').to_dict('index') if anatomy is not None else {}
-        for _, pair in pairs_to_process.iterrows():
-            cluster_id = int(pair["cluster_ID"])
-            region_id = int(pair["region_ID"]) if has_regions else None
+        anatomy_by_id = (anatomy.set_index('cluster_ID').to_dict('index')
+                         if anatomy is not None else {})
+        # Use the final statistics, including optional across-ROI FDR results.
+        # Each worker receives just one small ROI DataFrame, never the entire
+        # experimental table or large NIfTI arrays.
+        tests_by_pair = {}
+        for key, group_df in test_df_all.groupby(id_cols, sort=True):
+            keys = key if isinstance(key, tuple) else (key,)
+            tests_by_pair[tuple(int(k) for k in keys)] = group_df
 
-            if args.verbose:
-                if has_regions:
-                    print(f"Plotting cluster {cluster_id}, region {region_id}")
-                else:
-                    print(f"Plotting cluster {cluster_id}")
+        plot_jobs = []
+        for cluster_id, region_id, roi_df in roi_jobs:
+            key = (cluster_id, region_id) if has_regions else (cluster_id,)
+            plot_jobs.append((
+                roi_df, tests_by_pair[key], cluster_id, region_id,
+                args.order, args.labels, test_type, args.alternate,
+                args.ylabel, region_lut if has_regions else None,
+                args.symbol_alpha, measure, anatomy_by_id.get(cluster_id),
+                args.q is not None,
+            ))
 
-            plot_data(
-                all_df,
-                cluster_id,
-                region_id=region_id,
-                order=args.order,
-                labels=args.labels,
-                test_type=test_type,
-                alt=args.alternate,
-                ylabel=args.ylabel,
-                region_lut=region_lut,
-                symbol_alpha=args.symbol_alpha,
-                measure_name=measure,
-                anatomy=anatomy_by_id.get(cluster_id),
-                fdr_results=(test_df_all[(test_df_all['cluster_ID'] == cluster_id) &
-                               ((test_df_all['region_ID'] == region_id) if has_regions else True)]
-                             if args.q is not None else None),
-            )
+        if args.jobs == 1 or len(plot_jobs) == 1:
+            for job in plot_jobs:
+                _render_precomputed_plot(job)
+        else:
+            workers = min(args.jobs, len(plot_jobs))
+            print(f'Rendering {len(plot_jobs)} PDFs with {workers} processes...')
+            # spawn is safe on macOS and avoids inheriting Matplotlib state
+            # after the heatmap has already been rendered in the parent.
+            with ProcessPoolExecutor(max_workers=workers,
+                                     mp_context=get_context('spawn')) as pool:
+                for cluster_id, region_id in pool.map(_render_precomputed_plot, plot_jobs,
+                                                      chunksize=1):
+                    if args.verbose:
+                        print(f'Completed cluster {cluster_id}' +
+                              (f', region {region_id}' if has_regions else ''))
 
     verbose_end_msg()
 
