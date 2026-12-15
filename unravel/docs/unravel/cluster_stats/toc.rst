@@ -24,8 +24,8 @@ unravel.cluster_stats package
    sunburst_sort
    table
    crop
-   mean_IF
-   mean_IF_summary
+   mean_intensity
+   mean_intensity_summary
    clusters
    reshape
    effect_sizes/toc

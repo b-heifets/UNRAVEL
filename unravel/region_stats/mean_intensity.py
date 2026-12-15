@@ -1,102 +1,86 @@
 #!/usr/bin/env python3
-
-"""
-Use ``rstats_mean_IF`` (``rmi``) from UNRAVEL to measure mean intensity of immunofluorescence staining in brain regions in atlas space.
-
-Inputs:
-    - `*`.nii.gz
-    - path/atlas.nii.gz (e.g., atlas_CCFv3_2020_30um.nii.gz)
-
-Outputs: 
-    - ./rstats_mean_IF/image_name.csv with regional mean intensity values for each image
-
-Next: 
-    - cd rstats_mean_IF
-    - ``rstats_mean_IF_summary``
+"""Quantify mean voxel intensity in each atlas region (raw IF or z-score).
 
 Usage:
-------
-    rstats_mean_IF -i '<asterisk>.nii.gz' -a path/atlas [--regions 1 2 3] [--masks path/mask1.nii.gz path/mask2.nii.gz] [-v]
-"""
+    rstats_mean_IF -i '*.nii.gz' -a atlas.nii.gz [-mas brain_mask.nii.gz] [-r 12 34] [-mn z]
 
+- Default measure IF writes legacy directory rstats_mean_IF/.
+- -mn z writes regional_mean_z/; outputs always contain generic and legacy columns.
+- The same ROI index is reused for all samples; absent regions are not fabricated as zeros.
+"""
 import csv
+from pathlib import Path
 import nibabel as nib
 import numpy as np
-from pathlib import Path 
-import pandas as pd
 from rich.traceback import install
-
 from unravel.core.config import Configuration
 from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
-from unravel.core.img_io import load_3D_img
-from unravel.core.img_tools import label_IDs
 from unravel.core.utils import log_command, match_files, verbose_start_msg, verbose_end_msg
+from unravel.core.mean_intensity_common import (
+    prepare_roi_index, roi_mean_rows, validate_measure_name, write_measure_manifest,
+)
 from unravel.voxel_stats.apply_mask import load_mask
 
 
 def parse_args():
     parser = RichArgumentParser(formatter_class=SuppressMetavar, add_help=False, docstring=__doc__)
-
-    reqs = parser.add_argument_group('Required arguments')
-    reqs.add_argument('-i', '--input', help="Path(s) or glob pattern(s) for NIfTI images to process (e.g., '*.nii.gz')", required=True, nargs='*', action=SM)
-    reqs.add_argument('-a', '--atlas', help='Path/atlas.nii.gz (e.g., atlas_CCFv3_2020_30um.nii.gz or atlas_CCFv3_2020_30um_split.nii.gz)', required=True, action=SM)
-
-    opts = parser.add_argument_group('Optional arguments')
-    opts.add_argument('-r', '--regions', help='Space-separated list of region intensities to process. Default: process all IDs', nargs='*', type=int, action=SM)
-    opts.add_argument('-mas', '--masks', help='Paths to mask .nii.gz files to restrict analysis. Default: None', nargs='*', default=None, action=SM)
-
+    req = parser.add_argument_group('Required arguments')
+    req.add_argument('-i', '--input', required=True, nargs='+', action=SM,
+                     help='Paths or patterns for atlas-space 3D NIfTI samples.')
+    req.add_argument('-a', '--atlas', required=True, action=SM,
+                     help='Registered atlas label NIfTI.')
+    opt = parser.add_argument_group('Optional arguments')
+    opt.add_argument('-r', '--regions', nargs='*', type=int, action=SM,
+                     help='Region IDs; default all present in atlas and mask.')
+    opt.add_argument('-mas', '--masks', nargs='*', action=SM,
+                     help='Optional additional spatial mask(s), intersected.')
+    opt.add_argument('-mn', '--measure-name', default='IF', action=SM,
+                     help='Short output tag e.g. IF or z (default IF).')
     general = parser.add_argument_group('General arguments')
-    general.add_argument('-v', '--verbose', help='Increase verbosity. Default: False', action='store_true', default=False)
-
+    general.add_argument('-v', '--verbose', action='store_true', default=False)
     return parser.parse_args()
 
 
+def _read_integer_atlas(path):
+    nii = nib.load(str(path))
+    if len(nii.shape) != 3:
+        raise ValueError('Atlas must be 3D')
+    atlas = np.asanyarray(nii.dataobj)
+    if not np.issubdtype(atlas.dtype, np.integer):
+        # Do not use float32: it can silently corrupt large Allen CCF label IDs.
+        atlas = nii.get_fdata(dtype=np.float64)
+        if not np.all(np.isfinite(atlas)) or not np.all(atlas == np.rint(atlas)):
+            raise ValueError('Atlas must contain finite integer-valued region IDs')
+        atlas = atlas.astype(np.int64)
+    return atlas, nii
+
+
+def _aligned(nii, reference, name):
+    if nii.shape != reference.shape or not np.allclose(nii.affine, reference.affine,
+                                                       rtol=1e-5, atol=1e-4):
+        raise ValueError(f'{name} shape/affine is not aligned with the atlas')
+
+
 def calculate_mean_intensity(atlas, image, regions=None, verbose=False):
-    """Calculates mean intensity for each region in the atlas."""
+    """Backward-compatible helper; returns {region ID: mean} for present regions."""
+    ix = prepare_roi_index(atlas, allowed_primary=regions)
+    rows = roi_mean_rows(image, ix, primary_name='region_ID')
+    return {r['region_ID']: r['mean_intensity'] for r in rows}
 
-    if verbose:
-        print("\n    Calculating mean immunofluorescence intensity for each region in the atlas...\n")
 
-    # Filter out background
-    valid_mask = atlas > 0
-    valid_atlas = atlas[valid_mask].astype(int)  # Convert to int for bincount
-    valid_image = image[valid_mask]
-
-    # Use bincount to sum intensities for each cluster and count voxels
-    sums = np.bincount(valid_atlas, weights=valid_image)
-    counts = np.bincount(valid_atlas)
-
-    # Suppress the runtime warning and handle potential division by zero
-    with np.errstate(divide='ignore', invalid='ignore'):
-        mean_intensities = sums / counts
-
-    mean_intensities = np.nan_to_num(mean_intensities)
-
-    # Convert to dictionary (ignore background)
-    mean_intensities_dict = {i: mean_intensities[i] for i in range(1, len(mean_intensities))}
-
-    # Filter the dictionary if `regions` is provided and not empty
-    if regions is not None:
-        # Ensure `regions` is a list or set to prevent ambiguity
-        regions_set = set(regions) if not isinstance(regions, set) else regions
-        mean_intensities_dict = {region: mean_intensities_dict.get(region, 0) for region in regions_set}
-        mean_intensities_dict.pop(0, None)  # Drop the background
-        # mean_intensities_dict = {region: mean_intensities_dict[region] for region in regions if region in mean_intensities_dict}  # Original line
-
-    # Print the results
-    if verbose:
-        region_mean_df = pd.DataFrame(mean_intensities_dict.items(), columns=['Region', 'Mean_intensity'])
-        print(f'\n{region_mean_df}\n')
-
-    return mean_intensities_dict
-
-def write_to_csv(data, output_file):
-    """Writes the data to a CSV file."""
-    with open(output_file, 'w', newline='') as csvfile:
-        writer = csv.writer(csvfile)
-        writer.writerow(["Region_Intensity", "Mean_IF_Intensity"])
-        for key, value in data.items():
-            writer.writerow([key, value])
+def write_to_csv(rows, output):
+    """Generic columns plus original rstats columns for older downstream tools."""
+    with Path(output).open('w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=[
+            'Region_Intensity', 'Mean_IF_Intensity', 'region_ID', 'n_voxels', 'mean_intensity'
+        ])
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({
+                'Region_Intensity': r['region_ID'], 'Mean_IF_Intensity': r['mean_intensity'],
+                'region_ID': r['region_ID'], 'n_voxels': r['n_voxels'],
+                'mean_intensity': r['mean_intensity']
+            })
 
 
 @log_command
@@ -105,45 +89,31 @@ def main():
     args = parse_args()
     Configuration.verbose = args.verbose
     verbose_start_msg()
-
-    # Either use the provided list of region IDs or create it using unique intensities
-    if args.regions:
-        region_intensities = args.regions
-    else:
-        print(f'\nProcessing these region IDs from {args.atlas}')
-        atlas_img = load_3D_img(args.atlas, verbose=args.verbose)
-        region_intensities = label_IDs(atlas_img, min_voxel_count=1, print_IDs=True, print_sizes=False)
-        print()
-
-    atlas_nii = nib.load(args.atlas)
-    atlas_img = atlas_nii.get_fdata(dtype=np.float32)
-
-    # Apply mask(s) if provided
-    if args.masks is not None:
-        mask_imgs = [load_mask(path) for path in args.masks] if args.masks else []
-        mask_img = np.ones(atlas_img.shape, dtype=bool) if not mask_imgs else np.logical_and.reduce(mask_imgs)
-        atlas_img = np.where(mask_img, atlas_img, 0)
-
-    output_folder = Path('rstats_mean_IF')
-    output_folder.mkdir(parents=True, exist_ok=True)
-
-    files = match_files(args.input)
-    for file in files:
-        if str(file).endswith('.nii.gz'):
-            
-            nii = nib.load(file)
-            img = nii.get_fdata(dtype=np.float32)
-
-            # Calculate mean intensity
-            mean_intensities = calculate_mean_intensity(atlas_img, img, region_intensities, args.verbose)
-
-            output_filename = str(file.name).replace('.nii.gz', '.csv')
-            output = output_folder / output_filename
-
-            write_to_csv(mean_intensities, output)
-
-    print('CSVs with regional mean IF intensities output to ./rstats_mean_IF/')
-
+    measure = validate_measure_name(args.measure_name)
+    atlas, ref = _read_integer_atlas(args.atlas)
+    masks = []
+    for path in match_files(args.masks) if args.masks else []:
+        nii = nib.load(str(path))
+        _aligned(nii, ref, f'Mask {path}')
+        masks.append(np.asarray(load_mask(path), dtype=bool))
+    mask = np.logical_and.reduce(masks) if masks else None
+    index = prepare_roi_index(atlas, allowed_primary=args.regions, mask=mask)
+    out = Path('rstats_mean_IF' if measure == 'IF' else f'regional_mean_{measure}')
+    out.mkdir(parents=True, exist_ok=True)
+    write_measure_manifest(out, measure, analysis_type='region',
+                           atlas=str(Path(args.atlas).resolve()), n_rois=len(index.counts))
+    for path in match_files(args.input):
+        if not str(path).endswith('.nii.gz'):
+            continue
+        nii = nib.load(str(path))
+        _aligned(nii, ref, f'Image {path}')
+        img = nii.get_fdata(dtype=np.float32)
+        rows = roi_mean_rows(img, index, primary_name='region_ID')
+        output = out / (Path(path).name[:-7] + '.csv')
+        write_to_csv(rows, output)
+        if args.verbose:
+            print(f'    Saved {len(rows)} region means: {output}')
+    print(f'    Regional mean {measure} results: {out}')
     verbose_end_msg()
 
 

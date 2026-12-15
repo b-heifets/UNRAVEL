@@ -5,7 +5,7 @@ import pandas as pd
 from unravel.cluster_stats.quantification import accumulate, metric_rows
 from unravel.cluster_stats.cstats import pool_sample_metric
 from unravel.cluster_stats.descriptive import summarize_values
-from unravel.cluster_stats.mean_IF import build_label_index, calculate_mean_intensity
+from unravel.cluster_stats.mean_intensity import build_label_index, calculate_mean_intensity
 
 
 class QuantificationTests(unittest.TestCase):

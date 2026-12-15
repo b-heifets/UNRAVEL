@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 
 """
-Use ``cstats_mean_IF_prism`` (``cmip``) from UNRAVEL to prepare mean IF
+Use ``cstats_mean_intensity_prism`` (``cmip``) from UNRAVEL to prepare mean
 intensities for pasting into a GraphPad Prism Column table.
 
 The input can be either:
-    - Individual CSVs from ``cstats_mean_IF``
+    - Individual CSVs from ``cstats_mean_intensity``
     - One row-wise concatenated CSV containing the same columns
 
 Required input columns:
@@ -21,7 +21,7 @@ copying is skipped because the clipboard can contain only one Prism table.
 
 Usage for one cluster:
 ----------------------
-    cstats_mean_IF_prism \
+    cstats_mean_intensity_prism \
         -i '*.csv' \
         -c 1 \
         --order saline mdma meth \
@@ -29,22 +29,22 @@ Usage for one cluster:
 
 Usage with one concatenated CSV:
 --------------------------------
-    cstats_mean_IF_prism \
-        -i _concat/cluster_mean_IF_MEA_bin.csv \
+    cstats_mean_intensity_prism \
+        -i _concat/cluster_mean_intensity_MEA_bin.csv \
         -c 1 \
         --order saline mdma meth \
         --labels Saline MDMA Meth
 
 Usage for all clusters (inputs are loaded only once):
 ----------------------------------------------------
-    cstats_mean_IF_prism \
+    cstats_mean_intensity_prism \
         -i '*.csv' \
         --order saline mdma meth \
         --labels Saline MDMA Meth
 
 Usage for one cluster-region pair:
 ----------------------------------
-    cstats_mean_IF_prism \
+    cstats_mean_intensity_prism \
         -i '*.csv' \
         -c 1 \
         -r 123 \
@@ -85,7 +85,7 @@ def parse_args():
     opts.add_argument(
         "-i",
         "--input",
-        help="Path(s) or glob pattern(s) for cstats_mean_IF CSVs. Default: '*.csv'",
+        help="Path(s) or glob pattern(s) for cstats_mean_intensity CSVs. Default: '*.csv'",
         nargs="*",
         default=["*.csv"],
         action=SM,
@@ -187,7 +187,7 @@ def _coerce_integer_column(df, column):
 
 
 def load_mean_if_csvs(input_patterns, verbose=False):
-    """Load individual or concatenated cstats_mean_IF CSVs exactly once."""
+    """Load individual or concatenated cstats_mean_intensity CSVs exactly once."""
     paths = _unique_paths(match_files(input_patterns))
     paths = [path for path in paths if path.suffix.lower() == ".csv"]
 
@@ -594,7 +594,7 @@ def prepare_cstats_prism_table(
     order,
     labels,
 ):
-    """Prepare one cstats mean-IF table and its condition summary."""
+    """Prepare one cstats mean-intensity table and its condition summary."""
     prism_df = long_to_prism(
         pair_df,
         column="condition",

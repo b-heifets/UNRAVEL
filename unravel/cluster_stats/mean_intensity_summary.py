@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 """
-Use ``cstats_mean_IF_summary`` (``cmis``) from UNRAVEL to plot and summarize mean IF intensities.
+Summarize and plot mean voxel intensities (e.g. raw IF or standardized z-scores) in clusters.
 
 This script handles two input schemas:
 
@@ -17,7 +17,7 @@ Outputs:
     - Summary CSV with t-test, Tukey, or Dunnett results
     - Wide group summary (N, mean, SD, SEM, differences, Hedges g)
     - Optional group-mean heatmap (PDF), centered within each cluster or cluster-region pair
-    - Optional cluster_anatomy.csv and anatomical annotations for whole-cluster results
+    - Optional cluster_anatomy.csv, full-name anatomical subtitle, and anatomy annotations
 
 Note:
     - The first word of each CSV filename is used as the group name.
@@ -26,6 +26,8 @@ Note:
     - For Dunnett's test, the first group in --order is used as the control.
     - --heatmap -s generates the heatmap and CSVs without individual plots.
     - Heatmap centering subtracts the unweighted mean across groups; it does not z-score rows.
+    - Use -mn z to label outputs/axes for z-score data (default: infer from cmi manifest).
+    - The CSV data column remains mean_intensity for compatibility.
     - Whole-cluster anatomy uses --atlas or $ATLAS and the cluster map in the cmi manifest.
     - Use --cluster-index if the original map was moved or no manifest is available.
     - Region percentages refer to the entire original cluster, not just atlas-labeled voxels.
@@ -79,6 +81,10 @@ from statsmodels.stats.multicomp import pairwise_tukeyhsd
 from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
 from unravel.core.config import Configuration
 from unravel.core.utils import log_command, verbose_start_msg, verbose_end_msg
+from unravel.core.mean_intensity_common import (
+    pairwise_mean_tests, draw_mean_barplot, validate_measure_name as shared_validate_measure,
+    measure_ylabel, group_descriptive_summary, apply_fdr_to_tests,
+)
 
 
 DEFAULT_ATLAS_LUT = "CCFv3-2020_info.csv"
@@ -138,8 +144,8 @@ def parse_args():
     )
     opts.add_argument(
         '-y', '--ylabel',
-        help='Y-axis label for plots. Default: Mean IF Intensity.',
-        default='Mean IF Intensity',
+        help='Plot Y-axis label. Default depends on --measure-name.',
+        default=None,
         action=SM,
     )
     opts.add_argument(
@@ -150,9 +156,9 @@ def parse_args():
     )
     opts.add_argument(
         '-sa', '--symbol_alpha',
-        help='Opacity of individual data-point symbols. Default: 1.0',
+        help='Opacity of individual data-point symbols. Default: 0.5',
         type=float,
-        default=1.0,
+        default=0.5,
         action=SM,
     )
     opts.add_argument(
@@ -162,10 +168,16 @@ def parse_args():
         default=False,
     )
 
+    opts.add_argument('-q', '--q', type=float, default=None, action=SM,
+                      help='Optional BH-FDR across all tested cluster/region comparisons; default no cluster-level FDR.')
+
+    opts.add_argument('-mn', '--measure-name', action=SM, default=None,
+                      help='Short measurement tag (z, IF, raw). Default: read from cmi manifest or input folder; otherwise IF.')
+
     opts.add_argument('-a', '--atlas', default=os.environ.get('ATLAS') or None, action=SM,
                       help='Atlas for whole-cluster anatomy. Default: $ATLAS if set.')
     opts.add_argument('--cluster-index', action=SM,
-                      help='Cluster index for anatomy. Default: source from mean_IF_manifest.json.')
+                      help='Cluster index for anatomy. Default: source from mean_intensity_manifest.json (or legacy mean_IF_manifest.json).')
     opts.add_argument('--heatmap', action='store_true',
                       help='Save a heatmap of group means centered within each cluster.')
 
@@ -173,6 +185,31 @@ def parse_args():
     general.add_argument('-v', '--verbose', help='Increase verbosity. Default: False.', action='store_true', default=False)
 
     return parser.parse_args()
+
+
+def validate_measure_name(value):
+    """Short tag used to distinguish normalized and unnormalized data in output paths."""
+    return shared_validate_measure(value)
+
+
+def resolve_measure_name(explicit):
+    """Prefer explicit tag; otherwise infer from cmi metadata or its directory name."""
+    if explicit is not None:
+        return validate_measure_name(explicit)
+    manifest = next((f for f in (Path('mean_intensity_manifest.json'), Path('mean_IF_manifest.json')) if f.is_file()), None)
+    if manifest is not None:
+        try:
+            measure = json.loads(manifest.read_text()).get('measure_name')
+            if measure:
+                return validate_measure_name(measure)
+        except (ValueError, TypeError, OSError):
+            pass
+    match = re.match(r'^cluster(?:_region)?_mean_(.+?)_.+$', Path.cwd().name)
+    return validate_measure_name(match.group(1) if match else 'IF')
+
+
+def default_ylabel(measure):
+    return measure_ylabel(measure)
 
 
 def significance_label(p_value):
@@ -276,12 +313,12 @@ def resolve_cluster_index(explicit=None):
     """Use the exact cluster index recorded by cmi, unless explicitly overridden."""
     if explicit:
         return Path(explicit).expanduser().resolve(strict=True)
-    manifest = Path('mean_IF_manifest.json')
-    if not manifest.is_file():
-        raise FileNotFoundError('No mean_IF_manifest.json; supply --cluster-index.')
+    manifest = next((f for f in (Path('mean_intensity_manifest.json'), Path('mean_IF_manifest.json')) if f.is_file()), None)
+    if manifest is None:
+        raise FileNotFoundError('No mean-intensity manifest found; supply --cluster-index.')
     stamp = json.loads(manifest.read_text()).get('cluster_map')
     if not isinstance(stamp, list) or len(stamp) != 3:
-        raise ValueError('Invalid cluster_map in mean_IF_manifest.json; supply --cluster-index.')
+        raise ValueError(f'Invalid cluster_map in {manifest.name}; supply --cluster-index.')
     path = Path(stamp[0])
     if not path.is_file():
         raise FileNotFoundError(f'{path}: source cluster map missing; supply --cluster-index.')
@@ -289,6 +326,29 @@ def resolve_cluster_index(explicit=None):
     if [stat.st_size, stat.st_mtime_ns] != stamp[1:]:
         raise ValueError(f'{path}: cluster map changed since cmi. Rerun cmi before annotating.')
     return path
+
+
+def general_structure_name(name):
+    """Remove only atlas laminar suffixes; retain named anatomical subregions."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    return re.sub(r',\s*layer\s+[\w/+-]+$', '', name.strip(), flags=re.IGNORECASE)
+
+
+def general_region_from_overlap(ranked, lookup, cluster_volume):
+    """Dominant non-laminar full name, weighted by atlas overlap volume."""
+    groups = {}
+    for rid, volume in ranked:
+        info = lookup.get(rid, {})
+        full_name = general_structure_name(info.get('Region'))
+        if full_name is None:
+            continue
+        entry = groups.setdefault(full_name, dict(volume=0.0, color=info.get('Color')))
+        entry['volume'] += volume
+    if not groups:
+        return None, None, None
+    name, entry = max(groups.items(), key=lambda pair: pair[1]['volume'])
+    return name, 100 * entry['volume'] / cluster_volume, entry['color']
 
 
 def cluster_anatomy(cluster_index, atlas_path, lut, ids):
@@ -330,7 +390,8 @@ def cluster_anatomy(cluster_index, atlas_path, lut, ids):
                    cog_x_vox=cog[0], cog_y_vox=cog[1], cog_z_vox=cog[2],
                    dominant_region_ID=None, dominant_region=None, dominant_abbr=None,
                    dominant_region_percent=None, general_region=None, top_regions='',
-                   dominant_color=None, top_region_colors='')
+                   dominant_color=None, top_region_colors='',
+                   general_region_percent=None, general_region_color=None)
         top, colors = [], []
         for i, (rid, rv) in enumerate(ranked[:4]):
             info = lookup.get(rid, {})
@@ -346,6 +407,11 @@ def cluster_anatomy(cluster_index, atlas_path, lut, ids):
                            dominant_abbr=abbr, dominant_region_percent=pct,
                            general_region=info.get('General_region'),
                            dominant_color=info.get('Color'))
+        general_name, general_percent, general_color = general_region_from_overlap(
+            ranked, lookup, volume)
+        row.update(general_region=general_name,
+                   general_region_percent=general_percent,
+                   general_region_color=general_color)
         row['top_regions'] = '; '.join(top)
         row['top_region_colors'] = '; '.join(colors)
         rows.append(row)
@@ -383,49 +449,8 @@ def load_all_data():
     return df
 
 
-def perform_t_tests(df, order):
-    """Perform pairwise t-tests between groups."""
-    comparisons = []
-
-    for i in range(len(order)):
-        for j in range(i + 1, len(order)):
-            group1, group2 = order[i], order[j]
-            data1 = df[df["group"] == group1]["mean_intensity"]
-            data2 = df[df["group"] == group2]["mean_intensity"]
-
-            t_stat, p_value = ttest_ind(data1, data2)
-
-            comparisons.append({
-                "group1": group1,
-                "group2": group2,
-                "statistic": t_stat,
-                "p-adj": p_value,
-                "reject": p_value < 0.05,
-            })
-
-    return pd.DataFrame(comparisons)
-
-
-def perform_dunnett(df, order, alt):
-    """Perform Dunnett's tests comparing each non-control group to the first group in order."""
-    control_group = order[0]
-    treatment_groups = order[1:]
-
-    control_data = df[df["group"] == control_group]["mean_intensity"].values
-    experimental_data = [
-        df[df["group"] == group]["mean_intensity"].values
-        for group in treatment_groups
-    ]
-
-    test_stats = dunnett(*experimental_data, control=control_data, alternative=alt)
-
-    return pd.DataFrame({
-        "group1": [control_group] * len(test_stats.pvalue),
-        "group2": treatment_groups,
-        "statistic": test_stats.statistic,
-        "p-adj": test_stats.pvalue,
-        "reject": test_stats.pvalue < 0.05,
-    })
+# Statistical comparisons are centralized so cstats and rstats use identical
+# underlying tests and full-precision Tukey p-values.
 
 
 def safe_col_name(text):
@@ -441,39 +466,27 @@ def safe_col_name(text):
 
 
 def group_summary(df, order, id_cols, region_lut=None):
-    """One row per ROI, with group descriptives and pairwise group2 - group1 effects."""
-    stats = df.groupby(id_cols + ['group'], observed=True)['mean_intensity'].agg(
-        n='count', mean='mean', sd='std', sem='sem'
-    ).unstack('group')
-    wide = pd.DataFrame(index=stats.index)
-    names = {group: safe_col_name(group) for group in order}
-    if len(set(names.values())) != len(order):
-        raise ValueError('Group names must remain distinct after CSV column sanitization.')
-
-    for group in order:
-        for metric in ('n', 'mean', 'sd', 'sem'):
-            wide[f'{metric}_{names[group]}'] = stats[(metric, group)]
-
-    for a, b in combinations(order, 2):
-        n1, n2 = stats[('n', a)], stats[('n', b)]
-        dof = n1 + n2 - 2
-        delta = stats[('mean', b)] - stats[('mean', a)]
-        pooled = np.sqrt(((n1 - 1) * stats[('sd', a)]**2 +
-                          (n2 - 1) * stats[('sd', b)]**2) / dof.where(dof > 0))
-        valid = (n1 >= 2) & (n2 >= 2) & (pooled > 0)
-        suffix = f'{names[b]}_minus_{names[a]}'
-        wide[f'diff_{suffix}'] = delta
-        wide[f'hedges_g_{suffix}'] = (
-            delta / pooled.where(valid) * (1 - 3 / (4 * dof - 1))
-        )
-
-    wide = wide.reset_index()
+    """Shared effect-size calculations; retain cstats anatomy annotations."""
+    wide = group_descriptive_summary(df, order, id_cols)
     if 'region_ID' in id_cols and region_lut is not None:
         info = [get_region_info(r, region_lut) for r in wide['region_ID']]
         wide.insert(len(id_cols), 'region', [name for name, _ in info])
         wide.insert(len(id_cols) + 1, 'abbr', [abbr for _, abbr in info])
         wide['region_color'] = wide['region_ID'].map(region_lut.set_index('Region_ID')['Color'])
     return wide
+
+
+def readable_anatomy_color(color):
+    """Maintain atlas hue while ensuring readable text on white."""
+    try:
+        rgb = np.asarray(mpl.colors.to_rgb(color), dtype=float)
+    except (ValueError, TypeError):
+        return '#333333'
+    while np.dot(np.where(rgb <= .04045, rgb / 12.92,
+                          ((rgb + .055) / 1.055)**2.4),
+                 [.2126, .7152, .0722]) > .18:
+        rgb *= .94
+    return mpl.colors.to_hex(rgb)
 
 
 def color_heatmap_ticklabels(ax, rows):
@@ -499,17 +512,17 @@ def plot_heatmap(summary, order, labels, ylabel, output):
     means.columns = labels
     centered = means.sub(means.mean(axis=1), axis=0)
     row_labels = summary['cluster_ID'].astype(str)
-    row_axis_label = 'Cluster ID'
+    row_axis_label = 'Cluster ID: Region'
     if 'region_ID' in summary:
         regions = summary['region_ID'].astype(str)
         if 'abbr' in summary:
             regions = summary['abbr'].fillna('').astype(str)
             regions = regions.where(regions.eq(''), regions + ' | ') + summary['region_ID'].astype(str)
         row_labels += ': ' + regions
-        row_axis_label = 'Cluster ID / Region'
+        row_axis_label = 'Cluster ID: Region'
     elif 'dominant_abbr' in summary:
         row_labels += ': ' + summary['dominant_abbr'].fillna('Unlabeled').replace('', 'Unlabeled')
-        row_axis_label = 'Cluster ID / Region'
+        row_axis_label = 'Cluster ID: Region'
     centered.index = row_labels
 
     # Use a common symmetric color scale across pages, not per-row z-scores.
@@ -625,70 +638,9 @@ def write_dunnett_wide_csv(test_df_all, output_folder, output_prefix, order, ana
 
     print(f"Wide Dunnett summary CSV saved to ./{output_csv}\n")
 
-def perform_tukey(df):
-    """Perform Tukey's HSD test."""
-    test_results = pairwise_tukeyhsd(df["mean_intensity"], df["group"]).summary()
-    test_df = pd.DataFrame(test_results.data[1:], columns=test_results.data[0])
-
-    if "meandiff" in test_df.columns:
-        test_df = test_df.rename(columns={"meandiff": "mean_diff"})
-
-    if "p-adj" in test_df.columns:
-        test_df["p-adj"] = test_df["p-adj"].astype(float)
-
-    if "reject" in test_df.columns:
-        test_df["reject"] = test_df["reject"].astype(bool)
-
-    if "statistic" not in test_df.columns:
-        test_df["statistic"] = np.nan
-
-    return test_df
-
-
-def add_group_summary_columns(test_df, df):
-    """Add n, means, and mean differences to the stats table."""
-    group_stats = (
-        df.groupby("group")["mean_intensity"]
-        .agg(["count", "mean"])
-        .rename(columns={"count": "n", "mean": "mean"})
-    )
-
-    rows = []
-    for _, row in test_df.iterrows():
-        row = row.to_dict()
-        group1 = row["group1"]
-        group2 = row["group2"]
-
-        row["n_group1"] = int(group_stats.loc[group1, "n"]) if group1 in group_stats.index else np.nan
-        row["n_group2"] = int(group_stats.loc[group2, "n"]) if group2 in group_stats.index else np.nan
-        row["mean_group1"] = float(group_stats.loc[group1, "mean"]) if group1 in group_stats.index else np.nan
-        row["mean_group2"] = float(group_stats.loc[group2, "mean"]) if group2 in group_stats.index else np.nan
-        row["diff_group2_minus_group1"] = row["mean_group2"] - row["mean_group1"]
-
-        rows.append(row)
-
-    return pd.DataFrame(rows)
-
-
 def run_stats(df, order, test_type, alt):
-    """Run the selected statistical test."""
-    missing_groups = [group for group in order if group not in df["group"].unique()]
-    if missing_groups:
-        raise ValueError(f"Missing group(s) for this comparison: {missing_groups}")
-
-    if test_type == "tukey":
-        test_df = perform_tukey(df)
-    elif test_type == "dunnett":
-        test_df = perform_dunnett(df, order, alt)
-    elif test_type == "ttest":
-        test_df = perform_t_tests(df, order)
-    else:
-        raise ValueError(f"Unknown test type: {test_type}")
-
-    test_df = add_group_summary_columns(test_df, df)
-    test_df["significance"] = test_df["p-adj"].apply(significance_label)
-
-    return test_df
+    """Shared statistics; preserve legacy cluster t-test 'p-adj' alias."""
+    return pairwise_mean_tests(df, order, test_type, alt, legacy_ttest_p_adj=True)
 
 
 def prepare_plot_df(df, order, labels):
@@ -798,7 +750,7 @@ def add_cluster_anatomy_legend(ax, anatomy):
                for i, label in enumerate(labels)]
     # Two columns keep longer region names and percentages within a narrow plot.
     ncol = 1 if max(map(len, labels)) > 23 else min(2, len(labels))
-    return ax.legend(handles=handles, loc='lower center', bbox_to_anchor=(.5, 1.015),
+    return ax.legend(handles=handles, loc='lower center', bbox_to_anchor=(.5, 1.025),
                      ncol=ncol, frameon=False, fontsize=8, handlelength=.9,
                      handletextpad=.45, columnspacing=1.0, labelspacing=.25,
                      borderaxespad=0)
@@ -814,13 +766,20 @@ def plot_data(
     alt="two-sided",
     ylabel="Mean IF Intensity",
     region_lut=None,
-    symbol_alpha=1.0,
+    symbol_alpha=0.5,
     anatomy=None,
+    measure_name="IF",
+    fdr_results=None,
 ):
     """Plot data and return stats for one cluster or cluster-region pair."""
     df = get_pair_df(all_df, cluster_id, region_id)
     df = prepare_plot_df(df, order, labels)
     test_df = run_stats(df, order, test_type, alt)
+    if fdr_results is not None:
+        # When -q was requested, annotate cluster plots with adjusted results.
+        test_df = fdr_results.copy()
+        test_df['reject'] = test_df['reject_fdr']
+        test_df['significance'] = test_df['significance_fdr']
 
     predefined_colors = [
         "#2D67C8",  # blue
@@ -833,43 +792,8 @@ def plot_data(
     selected_colors = predefined_colors[:len(order)]
     group_colors = dict(zip(order, selected_colors))
 
-    plt.figure(figsize=(4, 4))
-    ax = sns.barplot(
-        x="group_label",
-        y="mean_intensity",
-        data=df,
-        color="white",
-        errorbar=("se"),
-        capsize=0.1,
-        linewidth=2,
-        edgecolor="black",
-    )
-
-    sns.stripplot(
-        x="group_label",
-        y="mean_intensity",
-        hue="group",
-        data=df,
-        palette=group_colors,
-        size=8,
-        linewidth=1,
-        edgecolor="black",
-        jitter=0.25,
-        alpha=symbol_alpha,
-    )
-
-    if ax.legend_:
-        ax.legend_.remove()
-
-    ax.set_ylabel(ylabel, weight="bold")
-    ax.set_xlabel("")
-    ax.set_xticks(np.arange(len(df["group_label"].unique())))
-    ax.set_xticklabels(ax.get_xticklabels(), weight="bold")
-    ax.tick_params(axis="both", which="major", width=2)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.spines["bottom"].set_linewidth(2)
-    ax.spines["left"].set_linewidth(2)
+    fig, ax = plt.subplots(figsize=(4.4, 4.4))
+    draw_mean_barplot(ax, df, order, labels, ylabel, symbol_alpha=symbol_alpha)
 
     y_max = df["mean_intensity"].max()
     y_min = df["mean_intensity"].min()
@@ -887,7 +811,7 @@ def plot_data(
 
     plt.ylim(y_min - 2 * height_diff, y_pos + 2 * height_diff)
 
-    output_folder = Path("cluster_region_mean_IF_summary" if region_id is not None else "cluster_mean_IF_summary")
+    output_folder = Path(f"cluster_region_mean_{measure_name}_summary" if region_id is not None else f"cluster_mean_{measure_name}_summary")
     output_folder.mkdir(parents=True, exist_ok=True)
 
     region_name, region_abbr = get_region_info(region_id, region_lut) if region_id is not None else (None, None)
@@ -905,15 +829,23 @@ def plot_data(
             file_stem = f"cluster_{cluster_id}_region_{region_id}"
 
     wrapped_title = "\n".join(textwrap.fill(line, 42) for line in title.splitlines())
-    fig = ax.figure
     if anatomy is not None and region_id is None:
+        # Fixed header stack: title, full-name subtitle, compact anatomy legend,
+        # then the plot. Avoid tight_layout expanding the empty gap between them.
+        general_name = anatomy.get('general_region')
+        general_color = anatomy.get('general_region_color') or anatomy.get('dominant_color') or '#333333'
+        if not isinstance(general_name, str) or not general_name:
+            general_name = anatomy.get('dominant_region') or 'Unlabeled'
+        # Use the same hue, darkened when needed for legibility on white.
+        general_color = readable_anatomy_color(general_color)
+        n_entries = len([x for x in (anatomy.get('top_regions') or '').split('; ') if x])
+        legend_rows = (n_entries + 1) // 2
+        fig.set_size_inches(4.8, 4.6 + max(0, legend_rows - 2) * .14)
+        ax.figure.subplots_adjust(left=.19, right=.96, bottom=.16, top=.73 - max(0, legend_rows - 2) * .035)
+        fig.text(.575, .985, wrapped_title, ha='center', va='top', fontweight='bold', fontsize=12)
+        fig.text(.575, .917, textwrap.fill(general_name, 46), ha='center', va='top',
+                 fontsize=9.2, fontweight='medium', color=general_color)
         add_cluster_anatomy_legend(ax, anatomy)
-        # Reserve a separate line for the title and extra height for legend rows.
-        n_entries = len((anatomy.get('top_regions') or '').split('; '))
-        fig.set_size_inches(4, 4.35 + .13 * n_entries)
-        heading = fig.suptitle(wrapped_title, fontweight='bold', fontsize=12, y=.99)
-        fig.tight_layout(rect=(0, 0, 1, .94))
-        heading.set_x(ax.get_position().x0 + ax.get_position().width / 2)
     else:
         ax.set_title(wrapped_title, fontweight='bold')
         fig.tight_layout()
@@ -938,6 +870,8 @@ def plot_data(
 def main():
     install()
     args = parse_args()
+    measure = resolve_measure_name(args.measure_name)
+    args.ylabel = args.ylabel or default_ylabel(measure)
     Configuration.verbose = args.verbose
     verbose_start_msg()
 
@@ -1040,6 +974,9 @@ def main():
 
         test_df_all = pd.concat([test_df_all, test_df], ignore_index=True)
 
+    if args.q is not None:
+        test_df_all = apply_fdr_to_tests(test_df_all, args.q)
+
     id_cols = ["cluster_ID"] + (["region_ID"] if has_regions else [])
     optional_region_cols = [col for col in ["region", "abbr"] if col in test_df_all.columns]
     stats_cols = [
@@ -1047,8 +984,13 @@ def main():
         "group2",
         "statistic",
         "p-adj",
+        "p-value",
         "reject",
         "significance",
+        "p-fdr",
+        "reject_fdr",
+        "significance_fdr",
+        "fdr_q",
         "n_group1",
         "n_group2",
         "mean_group1",
@@ -1059,10 +1001,10 @@ def main():
     keep_cols = id_cols + optional_region_cols + [col for col in stats_cols if col in test_df_all.columns]
     test_df_all = test_df_all[keep_cols]
 
-    output_folder = Path("cluster_region_mean_IF_summary" if has_regions else "cluster_mean_IF_summary")
+    output_folder = Path(f"cluster_region_mean_{measure}_summary" if has_regions else f"cluster_mean_{measure}_summary")
     output_folder.mkdir(parents=True, exist_ok=True)
 
-    output_prefix = "cluster_region_mean_IF_summary" if has_regions else "cluster_mean_IF_summary"
+    output_prefix = f"cluster_region_mean_{measure}_summary" if has_regions else f"cluster_mean_{measure}_summary"
     if anatomy is not None:
         anatomy.to_csv(output_folder / 'cluster_anatomy.csv', index=False)
         test_df_all = test_df_all.merge(anatomy, on='cluster_ID', validate='many_to_one')
@@ -1115,7 +1057,11 @@ def main():
                 ylabel=args.ylabel,
                 region_lut=region_lut,
                 symbol_alpha=args.symbol_alpha,
+                measure_name=measure,
                 anatomy=anatomy_by_id.get(cluster_id),
+                fdr_results=(test_df_all[(test_df_all['cluster_ID'] == cluster_id) &
+                               ((test_df_all['region_ID'] == region_id) if has_regions else True)]
+                             if args.q is not None else None),
             )
 
     verbose_end_msg()

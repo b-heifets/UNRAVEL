@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 
 """
-Use ``cstats_mean_IF`` (``cmi``) from UNRAVEL to measure mean intensity of immunofluorescence staining in clusters.
+Use ``cstats_mean_IF`` (``cmi``) to extract mean voxel intensities (raw IF or z-score) within clusters.
 
-By default, this measures mean IF intensity in each cluster.
+Specify -mn z for z-scored inputs; -mn IF (default) preserves legacy output naming.
 
 If an atlas is provided with ``--atlas/-a``, this measures mean IF intensity in each
 atlas region within each cluster.
@@ -19,11 +19,11 @@ Inputs:
 
 Outputs:
     - Cluster-only mode:
-        ./cluster_mean_IF_<cluster_index>/image_name.csv
-        Columns: condition, sample, cluster_ID, n_voxels, mean_intensity
+        ./cluster_mean_<measure>_<cluster_index>/image_name.csv
+        Columns: condition, sample, cluster_ID, n_voxels, mean_intensity (unchanged for compatibility)
 
     - Cluster-region mode:
-        ./cluster_region_mean_IF_<cluster_index>/image_name.csv
+        ./cluster_region_mean_<measure>_<cluster_index>/image_name.csv
         Columns: condition, sample, cluster_ID, region_ID, region, abbr, n_voxels, mean_intensity
 
 Next steps:
@@ -35,15 +35,16 @@ Next steps:
 
 Usage:
 ------
-    cstats_mean_IF -i path/rev_cluster_index.nii.gz [-ip '`*`.nii.gz'] [-c 1 2 3] [-v]
+    cstats_mean_IF -mn z -i path/rev_cluster_index.nii.gz [-ip '`*`.nii.gz'] [-c 1 2 3] [-v]
 
 Usage for region means within clusters:
 ---------------------------------------
-    cstats_mean_IF -i path/rev_cluster_index.nii.gz -a path/atlas.nii.gz [-ip '`*`.nii.gz'] [-c 1 2 3] [-r 10 20 30] [-v]
+    cstats_mean_IF -mn z -i path/rev_cluster_index.nii.gz -a path/atlas.nii.gz [-ip '`*`.nii.gz'] [-c 1 2 3] [-r 10 20 30] [-v]
 """
 
 import csv
 import json
+import re
 import nibabel as nib
 import numpy as np
 import pandas as pd
@@ -52,7 +53,11 @@ from rich.traceback import install
 
 from unravel.core.config import Configuration
 from unravel.core.help_formatter import RichArgumentParser, SuppressMetavar, SM
+from unravel.core.img_io import load_3D_img
 from unravel.core.utils import log_command, match_files, verbose_start_msg, verbose_end_msg
+from unravel.core.mean_intensity_common import (
+    prepare_roi_index, roi_mean_rows, validate_measure_name, write_measure_manifest,
+)
 
 
 def parse_args():
@@ -99,6 +104,12 @@ def parse_args():
         default='CCFv3-2020__regionID_side_IDpath_region_abbr.csv',
         action=SM,
     )
+    opts.add_argument(
+        '-mn', '--measure-name',
+        default='IF', action=SM,
+        help='Short measurement tag for output folders (e.g. z, IF, raw). Default: IF for compatibility.',
+    )
+
     general = parser.add_argument_group('General arguments')
     general.add_argument('-v', '--verbose', help='Increase verbosity', action='store_true', default=False)
 
@@ -106,90 +117,15 @@ def parse_args():
 
 # TODO: With rstats, data from all samples is consolidated into a single CSV per metric. This could be done here too
 
-def _has_values(values):
-    """Return True when an optional nargs list has at least one value."""
-    return values is not None and len(values) > 0
-
-
 def build_label_index(cluster_index, atlas=None, clusters=None, regions=None):
-    """
-    Precompute voxel membership for cluster-only or cluster-region mean IF.
-
-    Cluster-only mode:
-        key = cluster_ID
-
-    Cluster-region mode:
-        key = cluster_ID * key_base + region_ID
-    """
-
-    if atlas is None:
-        valid_mask = cluster_index > 0
-
-        if _has_values(clusters):
-            clusters = np.asarray(clusters, dtype=cluster_index.dtype)
-            valid_mask &= np.isin(cluster_index, clusters)
-
-        keys = cluster_index[valid_mask].astype(np.int64, copy=False)
-        key_base = None
-
-    else:
-        valid_mask = (cluster_index > 0) & (atlas > 0)
-
-        if _has_values(clusters):
-            clusters = np.asarray(clusters, dtype=cluster_index.dtype)
-            valid_mask &= np.isin(cluster_index, clusters)
-
-        if _has_values(regions):
-            regions = np.asarray(regions, dtype=atlas.dtype)
-            valid_mask &= np.isin(atlas, regions)
-
-        cluster_vals = cluster_index[valid_mask].astype(np.int64, copy=False)
-        region_vals = atlas[valid_mask].astype(np.int64, copy=False)
-
-        if cluster_vals.size == 0:
-            raise ValueError("No valid cluster-region voxels found.")
-
-        key_base = int(region_vals.max()) + 1
-        keys = cluster_vals * key_base + region_vals
-
-    if keys.size == 0:
-        raise ValueError("No valid cluster voxels found.")
-
-    counts = np.bincount(keys)
-    keep = counts > 0
-    keep[0] = False
-
-    return valid_mask, keys, counts, keep, key_base
+    """Build compact ROI index shared with rstats (supports large Allen IDs)."""
+    return prepare_roi_index(cluster_index, secondary=atlas,
+                             allowed_primary=clusters, allowed_secondary=regions)
 
 
-def calculate_mean_intensity(img, valid_mask, keys, counts, keep, key_base=None):
-    """Calculate mean IF intensity for precomputed cluster or cluster-region labels."""
-
-    img_vals = img[valid_mask].ravel()
-    finite = np.isfinite(img_vals)
-    sums = np.bincount(keys[finite], weights=img_vals[finite], minlength=len(counts))
-    counts = np.bincount(keys[finite], minlength=len(counts))
-
-    rows = []
-    for key in np.flatnonzero(keep):
-        n_voxels = int(counts[key])
-        mean_intensity = float(sums[key] / n_voxels) if n_voxels else np.nan
-
-        if key_base is None:
-            rows.append({
-                "cluster_ID": int(key),
-                "n_voxels": n_voxels,
-                "mean_intensity": mean_intensity,
-            })
-        else:
-            rows.append({
-                "cluster_ID": int(key // key_base),
-                "region_ID": int(key % key_base),
-                "n_voxels": n_voxels,
-                "mean_intensity": mean_intensity,
-            })
-
-    return rows
+def calculate_mean_intensity(img, index):
+    """Compute cluster or cluster-region means from the reusable ROI index."""
+    return roi_mean_rows(img, index, primary_name='cluster_ID', secondary_name='region_ID')
 
 
 def write_rows_to_csv(rows, output_file, condition, sample):
@@ -315,23 +251,18 @@ def load_region_lut(lut):
 def main():
     install()
     args = parse_args()
+    measure = validate_measure_name(args.measure_name)
     Configuration.verbose = args.verbose
     verbose_start_msg()
 
-    cluster_nii = nib.load(str(args.input))
-    cluster_index_img = np.asanyarray(cluster_nii.dataobj)
-    if cluster_index_img.ndim != 3:
-        raise ValueError("The cluster index must be 3D.")
+    cluster_index_img = load_3D_img(args.input, verbose=args.verbose)
 
     if not np.issubdtype(cluster_index_img.dtype, np.integer):
         raise ValueError("The cluster index must be an integer image.")
 
     atlas_img = None
     if args.atlas:
-        atlas_nii = nib.load(str(args.atlas))
-        if not np.allclose(atlas_nii.affine, cluster_nii.affine, rtol=1e-5, atol=1e-4):
-            raise ValueError("Atlas and cluster index affines differ.")
-        atlas_img = np.asanyarray(atlas_nii.dataobj)
+        atlas_img = load_3D_img(args.atlas, verbose=args.verbose)
 
         if not np.issubdtype(atlas_img.dtype, np.integer):
             raise ValueError("The atlas must be an integer label image.")
@@ -348,50 +279,38 @@ def main():
         regions=args.regions,
     )
 
-    mode = "cluster_region_mean_IF" if args.atlas else "cluster_mean_IF"
+    mode = f"cluster_region_mean_{measure}" if args.atlas else f"cluster_mean_{measure}"
     input_name = str(Path(args.input).name).replace(".nii.gz", "")
     output_folder = Path(f"{mode}_{input_name}")
     output_folder.mkdir(parents=True, exist_ok=True)
 
-    valid_mask, keys, counts, keep, key_base = label_index
+    # Preserve the source image and output measure for downstream summaries.
+    source = Path(args.input).expanduser().resolve()
+    stat = source.stat()
+    write_measure_manifest(output_folder, measure,
+                           cluster_map=[str(source), stat.st_size, stat.st_mtime_ns],
+                           analysis_type='cluster_region' if args.atlas else 'cluster')
 
     if args.verbose:
-        n_labels = int(np.count_nonzero(keep))
+        n_labels = len(label_index.counts)
         if args.atlas:
             print(f"\nProcessing {n_labels} cluster-region pairs.\n")
         else:
             print(f"\nProcessing {n_labels} clusters.\n")
 
-    files = list(dict.fromkeys(Path(p).resolve() for p in match_files(args.input_pattern)))
-    files = [p for p in files if str(p).endswith('.nii.gz')]
-    names = [p.name for p in files]
-    if not files or len(set(names)) != len(names):
-        raise ValueError('Expected NIfTI inputs with unique basenames.')
-    excluded = {Path(args.input).resolve()} | ({Path(args.atlas).resolve()} if args.atlas else set())
-    files = [p for p in files if p not in excluded]
-    if not files:
-        raise ValueError('No intensity images after excluding the cluster map and atlas.')
+    files = match_files(args.input_pattern)
 
     for file in files:
         if not str(file).endswith(".nii.gz"):
             continue
 
         nii = nib.load(file)
-        img = np.asanyarray(nii.dataobj)
-        if not np.allclose(nii.affine, cluster_nii.affine, rtol=1e-5, atol=1e-4):
-            raise ValueError(f"{file} affine differs from the cluster index.")
+        img = np.asanyarray(nii.dataobj, dtype=nii.header.get_data_dtype()).squeeze()
 
         if img.shape != cluster_index_img.shape:
             raise ValueError(f"{file} does not have the same shape as the cluster index.")
 
-        rows = calculate_mean_intensity(
-            img,
-            valid_mask,
-            keys,
-            counts,
-            keep,
-            key_base=key_base,
-        )
+        rows = calculate_mean_intensity(img, label_index)
 
         output_filename = str(file.name).replace(".nii.gz", ".csv")
         output = output_folder / output_filename
@@ -402,19 +321,7 @@ def main():
         condition, sample = condition_sample_from_filename(file)
         write_rows_to_csv(rows, output, condition, sample)
 
-    # Preserve source identity for downstream descriptive summaries.
-    def stamp(p):
-        p = Path(p).resolve()
-        return [str(p), p.stat().st_size, p.stat().st_mtime_ns]
-    (output_folder / 'mean_IF_manifest.json').write_text(json.dumps({
-        'cluster_map': stamp(args.input), 'atlas': stamp(args.atlas) if args.atlas else None,
-        'images': [stamp(p) for p in files],
-        'outputs': [stamp(output_folder / p.name.replace('.nii.gz', '.csv')) for p in files],
-        'clusters': args.clusters, 'regions': args.regions}, indent=2))
-    if args.atlas:
-        print(f"CSVs with cluster-region mean IF intensities output to ./{output_folder}/")
-    else:
-        print(f"CSVs with cluster mean IF intensities output to ./{output_folder}/")
+    print(f"Cluster mean {measure} intensity CSVs written to ./{output_folder}/")
 
     verbose_end_msg()
 

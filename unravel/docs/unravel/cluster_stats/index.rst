@@ -1,9 +1,9 @@
-.. _unravel.cluster_stats.mean_IF:
+.. _unravel.cluster_stats.index:
 
-unravel.cluster_stats.mean_IF module
-====================================
+unravel.cluster_stats.index module
+==================================
 
-.. automodule:: unravel.cluster_stats.mean_IF
+.. automodule:: unravel.cluster_stats.index
    :members:
    :undoc-members:
    :show-inheritance:

@@ -391,8 +391,8 @@ uc -m
 - [**cstats_sunburst**](unravel.cluster_stats.sunburst): Make CSVs for a sunburst plot of regional volumes.
 - [**cstats_find_incongruent_clusters**](unravel.cluster_stats.find_incongruent_clusters): Find clusters where the effect direction does not match the prediction of cstats_fdr (for validation of non-directional p value maps).
 - [**cstats_crop**](unravel.cluster_stats.crop): Crop clusters to a bounding box.
-- [**cstats_mean_IF**](unravel.cluster_stats.mean_IF): Compute mean immunofluo intensities for each cluster.
-- [**cstats_mean_IF_summary**](unravel.cluster_stats.mean_IF_summary): Plot mean immunofluo intensities for each cluster.
+- [**cstats_mean_IF**](unravel.cluster_stats.mean_intensity): Compute mean intensities for each cluster.
+- [**cstats_mean_IF_summary**](unravel.cluster_stats.mean_intensity_summary): Plot mean intensities for each cluster.
 - [**cstats_clusters**](unravel.cluster_stats.clusters): Make a cluster index image from a .nii.gz image.
 - [**effect_sizes**](unravel.cluster_stats.effect_sizes.effect_sizes): Calculate effect sizes for clusters.
 - [**effect_sizes_sex_abs**](unravel.cluster_stats.effect_sizes.effect_sizes_by_sex__absolute): Calculate absolute effect sizes by sex.
@@ -402,9 +402,9 @@ uc -m
 :::{tab-item} Region-wise stats
 - [**rstats**](unravel.region_stats.rstats): Compute regional cell counts, regional volumes, or regional cell densities.
 - [**rstats_summary**](unravel.region_stats.rstats_summary): Summarize regional cell densities.
-- [**rstats_mean_IF**](unravel.region_stats.rstats_mean_IF): Compute mean immunofluo intensities for regions.
-- [**rstats_mean_IF_in_seg**](unravel.region_stats.rstats_mean_IF_in_segmented_voxels): Compute mean immunofluo intensities in segmented voxels.
-- [**rstats_mean_IF_summary**](unravel.region_stats.rstats_mean_IF_summary): Plot mean immunofluo intensities for regions.
+- [**rstats_mean_IF**](unravel.region_stats.rstats_mean_intensity): Compute mean immunofluo intensities for regions.
+- [**rstats_mean_IF_in_seg**](unravel.region_stats.rstats_mean_intensity_in_segmented_voxels): Compute mean immunofluo intensities in segmented voxels.
+- [**rstats_mean_IF_summary**](unravel.region_stats.rstats_mean_intensity_summary): Plot mean immunofluo intensities for regions.
 :::
 
 :::{tab-item} Image I/O

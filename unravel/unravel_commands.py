@@ -328,13 +328,13 @@ def main():
             },
             "cstats_summary": {
                 "module": "unravel.cluster_stats.summary",
-                "description": "Summarize info on valid clusters (run after cluster_validation).",
+                "description": "Summarize info on valid clusters (run after cstats_quantification).",
                 "common": True,
                 "alias": "css"
             },
             "cstats_org_data": {
                 "module": "unravel.cluster_stats.org_data",
-                "description": "Organize CSVs from custer_validation.",
+                "description": "Organize CSVs from cstats_quantification.",
                 "common": False,
                 "alias": "cod"
             },
@@ -346,7 +346,7 @@ def main():
             },
             "cstats": {
                 "module": "unravel.cluster_stats.cstats",
-                "description": "Compute cluster validation statistics.",
+                "description": "Compute cluster quantification statistics.",
                 "common": False,
                 "alias": "cs"
             },
@@ -364,7 +364,7 @@ def main():
             },
             "cstats_table": {
                 "module": "unravel.cluster_stats.table",
-                "description": "Create a table of cluster validation data.",
+                "description": "Create a table of cluster quantification data.",
                 "common": False,
                 "alias": "ct"
             },
@@ -394,7 +394,7 @@ def main():
             },
             "cstats_find_incongruent": {
                 "module": "unravel.cluster_stats.find_incongruent_clusters",
-                "description": "Find clusters where the effect direction does not match the prediction of cluster_fdr (for validation of non-directional p value maps).",
+                "description": "Find clusters where the effect direction does not match the prediction of cluster_fdr (for quantification of non-directional p value maps).",
                 "common": False,
                 "alias": "cfi"
             },
@@ -404,18 +404,24 @@ def main():
                 "common": False,
                 "alias": "crop_cluster"
             },
-            "cstats_mean_IF": {
-                "module": "unravel.cluster_stats.mean_IF",
-                "description": "Compute mean immunofluo intensities for each cluster. ",
-                "common": False,
-                "alias": "cmi"
+            "cstats_mean_intensity": {
+                "module": "unravel.cluster_stats.mean_intensity",
+                "description": "Compute mean intensities for each cluster.",
+                "common": True,
+                "alias": "cmi, cstats_mean_IF"
             },
-            "cstats_mean_IF_summary": {
-                "module": "unravel.cluster_stats.mean_IF_summary",
-                "description": "Plot mean immunofluo intensities for each cluster.",
-                "common": False,
-                "alias": "cmis"
+            "cstats_mean_intensity_summary": {
+                "module": "unravel.cluster_stats.mean_intensity_summary",
+                "description": "Analyze and plot mean intensities for each cluster.",
+                "common": True,
+                "alias": "cmis, cstats_mean_IF_summary"
             },
+            "cstats_mean_intensity_prism": {
+                "module": "unravel.cluster_stats.mean_intensity_prism",
+                "description": "Prepare mean intensity tables for Prism analysis.",
+                "common": False,
+                "alias": "cmip, cstats_mean_IF_prism"
+            },            
                 "cstats_clusters": {
                 "module": "unravel.cluster_stats.clusters",
                 "description": "Make a cluster index image from a .nii.gz image",
@@ -442,7 +448,7 @@ def main():
             },
             "cstats_reshape": {
                 "module": "unravel.cluster_stats.reshape",
-                "description": "Reshape cluster validation data.",
+                "description": "Reshape cluster quantification data.",
                 "common": False,
                 "alias": "reshape"
             },
@@ -462,32 +468,26 @@ def main():
         "Region-wise stats": {
             "rstats": {
                 "module": "unravel.region_stats.rstats",
-                "description": "Compute regional cell counts, regional volumes, or regional cell densities.",
+                "description": "Compute regional cell counts, regional volumes, regional cell densities, etc. at full resolution",
                 "common": True
             },
             "rstats_summary": {
                 "module": "unravel.region_stats.rstats_summary",
-                "description": "Summarize regional cell densities.",
+                "description": "Summarize full resolution regional measurements.",
                 "common": True,
                 "alias": "rss"
             },
-            "rstats_mean_IF": {
-                "module": "unravel.region_stats.rstats_mean_IF",
-                "description": "Compute mean immunofluo intensities for regions.",
-                "common": False,
-                "alias": "rmi"
+            "rstats_mean_intensity": {
+                "module": "unravel.region_stats.rstats_mean_intensity",
+                "description": "Compute mean intensities for regions in atlas space.",
+                "common": True,
+                "alias": "rmi, rstats_mean_IF"
             },
-            "rstats_mean_IF_in_seg": {
-                "module": "unravel.region_stats.rstats_mean_IF_in_segmented_voxels",
-                "description": "Compute mean immunofluo intensities in segmented voxels.",
-                "common": False,
-                "alias": "rmiis"
-            },
-            "rstats_mean_IF_summary": {
-                "module": "unravel.region_stats.rstats_mean_IF_summary",
-                "description": "Plot mean immunofluo intensities for regions.",
-                "common": False,
-                "alias": "rmis"
+            "rstats_mean_intensity_summary": {
+                "module": "unravel.region_stats.rstats_mean_intensity_summary",
+                "description": "Plot mean intensities for regions in atlas space.",
+                "common": True,
+                "alias": "rmis, rstats_mean_IF_summary"
             }
         },
         "Image I/O": {
