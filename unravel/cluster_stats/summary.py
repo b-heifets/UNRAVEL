@@ -14,7 +14,7 @@ Use separate working directories for each comparison and metric.
 Usage:
 ------
     css --descriptive -m cluster_index.nii.gz -sk sample_key.csv -g Control SD -me label_density mean_in_cluster_rb20 -d /path/to/samples
-    css --descriptive -m cluster_index.nii.gz -sk sample_key.csv -g Control SD --mean-if-dir cluster_mean_IF_dir
+    css --descriptive -m cluster_index.nii.gz -sk sample_key.csv -g Control SD --mean-intensity-dir cluster_mean_z_dir
     css -c cluster_summary.ini -cvd 'comparison_q*' -vd path/vstats -sk sample_key.csv -g Control SD -me cell_density -d /path/to/samples
 """
 
@@ -61,9 +61,9 @@ def parse_args():
     desc = parser.add_argument_group('Optional descriptive mode')
     desc.add_argument('--descriptive', action='store_true', help='Retain supplied clusters; export descriptive statistics without tests')
     desc.add_argument('-m', '--cluster-maps', nargs='*', help='Exact cluster map used for cq; or matching LH and RH maps', action=SM)
-    desc.add_argument('--mean-if-dir', help='Optional cluster-only cstats_mean_IF CSV directory', action=SM)
-    desc.add_argument('--mean-if-map', help='Exact map used by cmi if different from the native quantification map', action=SM)
-    desc.add_argument('--mean-if-tag', default='mean_z', help='Name for atlas mean metric. Default: mean_z', action=SM)
+    desc.add_argument('--mean-intensity-dir', '--mean-if-dir', dest='mean_intensity_dir', help='Optional cluster-only cstats_mean_intensity CSV directory (legacy --mean-if-dir also accepted).', action=SM)
+    desc.add_argument('--mean-intensity-map', '--mean-if-map', dest='mean_intensity_map', help='Exact atlas-space cluster map used by cmi if different from the native quantification map.', action=SM)
+    desc.add_argument('--mean-intensity-tag', '--mean-if-tag', dest='mean_intensity_tag', default=None, help='Metric label for atlas-space mean intensity; default inferred from the cmi manifest or folder name.', action=SM)
     desc.add_argument('-o', '--descriptive-output', help='Output directory. Default: descriptive/<cluster map>', action=SM)
     desc.add_argument('--anatomy', action='store_true', help='Generate anatomical overlap, tables and 3D model for all supplied IDs')
     desc.add_argument('--anatomy-mirror', action='store_true', help='Mirror a unilateral anatomy map for the 3D model only')
@@ -86,7 +86,7 @@ def parse_args():
 # TODO: Could include warning if directories are present in the current working directory that should not be there
 # TODO: Could make it possible to generate data for all clusters, not just valid clusters
 # TODO: Given that the cluster_index_dir and cluster_info.txt names should be related, could add a check for this (perhaps also simplify logic for finding the cluster_info.txt file)
-# TODO: cluster_mean_IF_summary_ttest.csv has the p-value column named as p-adj even for t-tests. Could change this to p_val
+# TODO: Review legacy t-test p-value field naming in cstats summaries (avoid labeling unadjusted p-values as adjusted).
 # TODO: Include some form of logging regarding the segmentation that was used in sample??/clusters/output_dir (in the dir name, output file names, or in a .txt file). Currently if a new segmentation is used, old outputs must be moved to a new directory to avoid confusion.
 # TODO: Currently to exclude hemispheres I am moving the sample??/clusters/<cluster_val_dir>/ directories that correspond to hemispheres I want to exclude. Could instead add an arg to specify hemispheres to exclude and have the script ignore the corresponding directories. This would be more user-friendly and less prone to error than having the user move directories around. 
 

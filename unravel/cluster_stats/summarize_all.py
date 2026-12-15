@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 
 """
-Use ``cstats_summarize_all`` (``csa``) from UNRAVEL to organize all-cluster
-cluster-validation data for descriptive Prism plotting.
+Use ``cstats_summarize_all`` (``csa``) to organize legacy cluster-quantification
+CSVs for descriptive Prism plotting. This wrapper is optional for new cq workflows.
 
-This is a lightweight, no-statistics counterpart to ``cstats_summary``. It does
+This is a legacy convenience wrapper, not a replacement for ``cq`` or
+``css --descriptive``. It does
 not run ``cstats``, does not define valid clusters, and does not filter clusters
 by validation-metric differences. Instead, it organizes one validation metric at
 a time and exports all clusters for plotting/QC.
 
 Typical use cases:
     - Report cell densities for all clusters.
-    - Report cluster-wide mean background-subtracted c-Fos IF for all clusters.
-    - Report cluster-wide mean background-subtracted and z-scored c-Fos IF for
+    - Report cluster-wide mean background-subtracted c-Fos fluorescence for all clusters.
+    - Report cluster-wide mean background-subtracted and z-scored c-Fos fluorescence for
       all clusters.
 
 Prereqs:
-    - ``cstats_validation`` has already been run for all clusters.
-    - Run one metric/output type at a time. For example, run separately for
-      ``cell_density``, z-scored ``mean_in_cluster``, and raw
-      background-subtracted ``mean_in_cluster``.
+    - ``cstats_quantification`` (``cq``; legacy ``cstats_validation``) has already been run for all clusters.
+    - Run one metric/output type at a time. With tagged cq outputs, pass the
+      complete metric stem (e.g., ``mean_in_cluster_rb20``).
     - If sample CSVs have not already been condition-prefixed, provide
       ``--sample_key`` so ``utils_prepend`` can rename them.
 
@@ -34,22 +34,22 @@ Inputs:
     - Either existing organized directories containing condition-prefixed CSVs
       from ``cstats_org_data`` / ``utils_prepend``
     - Or raw ``sample??/clusters/<cluster_validation_dir>/<metric>_data.csv``
-      outputs from ``cstats_validation`` when ``--dirs`` and ``--cluster_val_dirs``
+      outputs from ``cstats_quantification`` when ``--dirs`` and ``--cluster_val_dirs``
       are provided.
 
 Outputs:
-    - For each organized cluster-validation metric directory:
+    - For each organized cluster-quantification metric directory:
         - ``_prism/<metric>_summary.csv`` and related QC summaries from ``cstats_prism``
         - ``_reshaped_<value_name>/<value_name>_long.csv``
         - ``_reshaped_<value_name>/<value_name>_wide.csv``
         - ``_reshaped_<value_name>/by_cluster/cluster_<ID>__<value_name>.csv``
 
-Usage after ``cstats_validation``:
+Usage after ``cstats_quantification``:
 ----------------------------------
     cstats_summarize_all \
         -g AwS AwP AnS AnP \
         -d /path/to/experiment \
-        -cvd 'cluster_mean_IF_AnP_v_AnS_vox_p_tstat1_q0.05*' \
+        -cvd 'cluster_set_*' \
         -me cell_density \
         -sk sample_key.csv \
         -td _all_clusters_cell_density \
@@ -65,14 +65,14 @@ Usage after ``cstats_org_data`` has already been run:
         -me cell_density \
         -v
 
-Usage for mean IF exports:
+Usage for tagged mean-intensity exports:
 --------------------------
     cstats_summarize_all \
         -g AwS AwP AnS AnP \
-        -me mean_in_cluster \
-        -vn mean_IF_z \
+        -me mean_in_cluster_z \
+        -vn mean_z \
         -sk sample_key.csv \
-        -td _all_clusters_mean_IF_z \
+        -td _all_clusters_mean_z \
         -v
 """
 
@@ -99,14 +99,6 @@ OUTPUT_DIR_NAMES = {
     "_valid_clusters_stats",
     "_valid_clusters_prism",
 }
-
-METRIC_CHOICES = [
-    "cell_density",
-    "label_density",
-    "mean_in_cluster",
-    "mean_in_seg_in_cluster",
-]
-
 
 def parse_args():
     parser = RichArgumentParser(formatter_class=SuppressMetavar, add_help=False, docstring=__doc__)
@@ -141,9 +133,8 @@ def parse_args():
     org.add_argument(
         "-me",
         "--metric",
-        help="Metric output from cstats_validation to aggregate. Default: cell_density",
+        help="Metric CSV stem from cq (e.g., label_density, mean_in_cluster_rb20, mean_in_seg_in_cluster_rb20). Default: cell_density",
         default="cell_density",
-        choices=METRIC_CHOICES,
         action=SM,
     )
     org.add_argument(
@@ -234,9 +225,9 @@ def infer_support_name(metric: str) -> str:
         return "cell_count"
     if metric == "label_density":
         return "label_volume"
-    if metric == "mean_in_cluster":
+    if metric.startswith("mean_in_cluster"):
         return "cluster_voxel_count"
-    if metric == "mean_in_seg_in_cluster":
+    if metric.startswith("mean_in_seg_in_cluster"):
         return "seg_voxel_count"
     return "support"
 

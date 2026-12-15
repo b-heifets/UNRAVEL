@@ -79,39 +79,64 @@ def summarize_values(data, groups):
 
 
 def get_atlas_means(directory, ids, expected_map):
+    """Read atlas-space cmi outputs, checking the source map when metadata exists.
+
+    Supports the current mean_intensity_manifest.json as well as the older
+    mean_IF_manifest.json. The newer manifest does not enumerate CSV outputs,
+    so their individual checksums/timestamps cannot be verified.
+    """
     if not directory:
         return None
-    directory=Path(directory)
-    manifest_path=directory/'mean_IF_manifest.json'
-    def stamp(p):
-        p=Path(p).resolve();return [str(p),p.stat().st_size,p.stat().st_mtime_ns]
-    if manifest_path.exists():
-        manifest=json.loads(manifest_path.read_text())
-        if manifest['cluster_map'] != stamp(expected_map) or manifest.get('atlas'):
-            raise ValueError('cmi map differs from expected cluster-only map; specify --mean-if-map or rerun cmi.')
-        files=[directory/Path(x[0]).name for x in manifest['outputs']]
-        # Permit moving the folder, but require the CSVs to retain original sizes/timestamps.
-        if any(stamp(p)[1:]!=x[1:] for p,x in zip(files,manifest['outputs'])):
-            raise ValueError('cmi CSV changed since quantification; rerun cmi.')
+    directory = Path(directory)
+    modern_path = directory / 'mean_intensity_manifest.json'
+    legacy_path = directory / 'mean_IF_manifest.json'
+    manifest_path = modern_path if modern_path.exists() else legacy_path
+
+    def stamp(path):
+        path = Path(path).resolve()
+        stat = path.stat()
+        return [str(path), stat.st_size, stat.st_mtime_ns]
+
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else None
+    if manifest is not None:
+        if manifest.get('cluster_map') != stamp(expected_map):
+            raise ValueError('cmi source cluster map differs from the supplied --mean-intensity-map; rerun cmi or specify the correct map.')
+        if manifest.get('atlas') or manifest.get('analysis_type', 'cluster') != 'cluster':
+            raise ValueError('Use cluster-only cmi CSVs, not cluster-region means.')
+        if 'outputs' in manifest:
+            files = [directory / Path(row[0]).name for row in manifest['outputs']]
+            if any(stamp(file)[1:] != row[1:] for file, row in zip(files, manifest['outputs'])):
+                raise ValueError('cmi CSV changed since quantification; rerun cmi.')
+        else:
+            files = sorted(directory.glob('*.csv'))
+            print('    [yellow]Current cmi manifest identifies the source map but does not fingerprint individual CSVs.[/]')
     else:
-        print('    [yellow]No cmi manifest; atlas mean source map cannot be verified.[/]')
-        files=sorted(directory.glob('*.csv'))
+        print('    [yellow]No cmi manifest; atlas-space mean source map cannot be verified.[/]')
+        files = sorted(directory.glob('*.csv'))
+
     if not files:
-        raise ValueError(f'No cstats_mean_IF CSVs in {directory}')
-    df=pd.concat((pd.read_csv(p) for p in files),ignore_index=True)
-    required={'sample','cluster_ID','n_voxels','mean_intensity'}
-    if not required <= set(df) or 'region_ID' in df or df.duplicated(['sample','cluster_ID']).any():
-        raise ValueError('Use cluster-only cstats_mean_IF outputs, one file per animal (no hemisphere duplicates).')
+        raise ValueError(f'No cstats_mean_intensity CSVs in {directory}')
+    df = pd.concat((pd.read_csv(file) for file in files), ignore_index=True)
+    required = {'sample', 'cluster_ID', 'n_voxels', 'mean_intensity'}
+    if not required <= set(df) or 'region_ID' in df or df.duplicated(['sample', 'cluster_ID']).any():
+        raise ValueError('Use cluster-only cmi outputs, one file per animal (no hemisphere duplicates).')
     if not set(df.cluster_ID) <= set(ids):
         raise ValueError('Atlas mean cluster IDs do not match the supplied map(s).')
-    return df.set_index(['sample','cluster_ID'])
+
+    # Preserve the measurement tag for css --descriptive; e.g., -mn z -> mean_z.
+    measure = manifest.get('measure_name') if manifest else None
+    if not measure:
+        match = re.search(r'cluster_mean_(.+?)_', directory.name)
+        measure = match.group(1) if match else None
+    df.attrs['measure_name'] = measure
+    return df.set_index(['sample', 'cluster_ID'])
 
 
 def run_descriptive(args, pattern='sample??'):
     if not args.cluster_maps or not args.sample_key:
         raise ValueError('--descriptive requires -m cluster map(s) and -sk sample_key.csv.')
-    if not args.metric and not args.mean_if_dir:
-        raise ValueError('Specify -me metric output names and/or --mean-if-dir.')
+    if not args.metric and not args.mean_intensity_dir:
+        raise ValueError('Specify -me metric output names and/or --mean-intensity-dir.')
     if args.higher_group or args.cluster_val_dirs or args.vstats_path:
         raise ValueError('Use explicit -m in descriptive mode; -hg, -cvd and -vd are legacy validation options.')
     maps=[Path(p).resolve(strict=True) for p in args.cluster_maps]
@@ -147,11 +172,12 @@ def run_descriptive(args, pattern='sample??'):
             if p.name in samples and samples[p.name]!=p:
                 raise ValueError(f'Duplicate sample directory name: {p.name}')
             samples[p.name]=p
-    mean_map=Path(args.mean_if_map).resolve(strict=True) if args.mean_if_map else maps[0]
-    if args.mean_if_dir and not np.array_equal(ids,map_ids(mean_map)):
+    mean_map=Path(args.mean_intensity_map).resolve(strict=True) if args.mean_intensity_map else maps[0]
+    if args.mean_intensity_dir and not np.array_equal(ids,map_ids(mean_map)):
         raise ValueError('Atlas mean map must contain the same cluster IDs.')
-    atlas=get_atlas_means(args.mean_if_dir,ids,mean_map)
-    if args.mean_if_dir and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*',args.mean_if_tag):
+    atlas=get_atlas_means(args.mean_intensity_dir,ids,mean_map)
+    atlas_metric_tag = args.mean_intensity_tag or ('mean_' + atlas.attrs['measure_name'] if atlas is not None and atlas.attrs.get('measure_name') else 'mean_intensity')
+    if atlas is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', atlas_metric_tag):
         raise ValueError('Invalid atlas mean metric tag.')
     rows=[]
     metrics=list(dict.fromkeys(args.metric or []))
@@ -193,7 +219,7 @@ def run_descriptive(args, pattern='sample??'):
                     rec=atlas.loc[(animal,cid)];value=rec.mean_intensity;support=rec.n_voxels
                 else:
                     value=support=np.nan
-                rows.append(dict(metric=args.mean_if_tag,cluster_ID=cid,sample=animal,condition=condition,
+                rows.append(dict(metric=atlas_metric_tag,cluster_ID=cid,sample=animal,condition=condition,
                                  value=value,support=support,cluster_volume=np.nan,
                                  status='ok' if np.isfinite(value) else 'missing_or_nonfinite'))
     data=pd.DataFrame(rows)
@@ -214,7 +240,7 @@ def run_descriptive(args, pattern='sample??'):
         (out/'prism').mkdir(exist_ok=True)
         wide.to_csv(out/'prism'/f'{metric}_summary.csv')
     atomic_write(out/'summary_manifest.json',json.dumps(dict(cluster_maps=[file_stamp(p) for p in maps],
-                 sample_key=file_stamp(args.sample_key),groups=groups,metrics=metrics,mean_if_dir=str(args.mean_if_dir or ''),mean_if_map=str(mean_map) if args.mean_if_dir else None,
+                 sample_key=file_stamp(args.sample_key),groups=groups,metrics=metrics,mean_intensity_dir=str(args.mean_intensity_dir or ''),mean_intensity_map=str(mean_map) if args.mean_intensity_dir else None, mean_intensity_tag=atlas_metric_tag if args.mean_intensity_dir else None,
                  interpretation='Descriptive; ROIs selected upstream, no significance filtering.'),indent=2))
     print(f'    Saved descriptive summaries for {len(ids)} clusters to {out}')
     if (data.status!='ok').any():

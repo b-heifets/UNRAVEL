@@ -4,11 +4,11 @@
 Use ``cstats_reshape`` (``reshape``) from UNRAVEL to export raw cluster validation data as long, wide and per-cluster CSVs.
 
 Prereqs:
-    - ``cstats_validation``, ``cstats_org_data``, ``cstats_group_data``, ``utils_prepend``
-    - or ``cstats_mean_IF`` for reshaping mean IF intensity data (metric column autodetected if cols: sample, cluster_ID, <metric_col> are present)
+    - ``cstats_quantification`` (legacy ``cstats_validation``), ``cstats_org_data``, ``cstats_group_data``, ``utils_prepend``
+    - or ``cstats_mean_intensity`` (``cmi``) for cluster-only intensity CSVs (including z-scores)
 
 Input files:
-    - `*_data.csv` from ``cstats_validation`` after condition prefixes were prepended
+    - `*_data.csv` from ``cstats_quantification`` after condition prefixes were prepended
       e.g., saline_cell_density_data.csv, drug_cell_density_data.csv
 
 Outputs:
@@ -27,9 +27,9 @@ Usage with combined groups:
 ---------------------------
     cstats_reshape -g saline MBDB MDAI RMDMA SMDMA --combine `entactogens=MBDB+MDAI+RMDMA+SMDMA`
 
-Usage for mean_IF data:
+Usage for mean intensity data (cluster-only cmi CSVs):
 -----------------------
-    cstats_reshape -g AwS AwP -o _reshaped_mean_IF
+    cstats_reshape -g AwS AwP -o _reshaped_mean_intensity
 """
 
 import pandas as pd
@@ -68,6 +68,8 @@ def detect_simple_metric_schema(first_df):
 
     excluded_cols = required_cols | {"condition", "n_voxels"}
 
+    # Generic cmi CSVs contain sample, cluster_ID, n_voxels, mean_intensity.
+    # This fallback is intended for cluster-only measurements.
     metric_cols = [
         c for c in first_df.columns
         if c not in excluded_cols

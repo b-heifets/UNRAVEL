@@ -4,7 +4,7 @@
 Use ``cstats_prism`` (``prism``) from UNRAVEL to organize data for clusters for plotting in Prism.
 
 Inputs:
-    `*`.csv from ``cstats_org_data`` / ``cstats_validation`` outputs in the working dir
+    `*`.csv from ``cstats_org_data`` / ``cstats_quantification`` (legacy ``cstats_validation``) outputs in the working dir
 
 CSV naming conventions:
     - Condition: first word before '_' in the file name (use ``utils_prepend`` if needed)
@@ -69,7 +69,7 @@ def parse_args():
 # /usr/local/UNRAVEL_dev/unravel/cluster_stats/prism.py:190: PerformanceWarning: dropping on a non-lexsorted multi-index without a level parameter may impact performance.
 # density_col_summary_df_sum = density_col_summary_df_sum.drop('cluster_ID').reset_index().T
 # TODO: Simplify and improve handling when data is missing or empty 
-# TODO: Restore support for processing CSVs from cstats_mean_IF with generic schema (also need to handle pooling and excluded hemispheres). 
+# Atlas-space cmi (mean_intensity) CSVs use a distinct schema: export these with cstats_mean_intensity_prism (cmip). 
 
 def sort_samples(sample_names):
     # Extract the numeric part of the sample names and sort by it
@@ -312,7 +312,7 @@ def main():
     support_col = schema['support_col']
     aggregation_method = schema['aggregation_method']
 
-    # Generate a summary table for the main metric column (e.g., cell_count, label_volume, mean_IF_intensity)
+    # Generate a summary table for the main metric column (e.g., cell_count, label_volume, mean_intensity)
     value_summary_df = generate_summary_table(csv_files, schema, field='value')
 
     if support_col is not None:

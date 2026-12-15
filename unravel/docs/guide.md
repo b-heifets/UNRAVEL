@@ -1,7 +1,7 @@
 # LSFM/STPT Guide
 
 
-* This guide focuses on our most common workflow (IF/iDISCO --> LSFM --> atlas registration --> voxel-wise stats --> cluster validation).
+* This guide focuses on our most common workflow (labeling/iDISCO --> LSFM --> atlas registration --> voxel-wise stats --> cluster validation).
 * These [video tutorials](https://drive.google.com/drive/folders/1y5G0A1vnQhfM41FlJyMnOf7KIDZ7o3sD?usp=sharing) cover roughly similar content, but please refer to this guide and command help guides for additional info.
 * For getting started, test commands using these downsampled images from an [example mouse](https://drive.google.com/drive/folders/1bKgN9UWaBq5b4LrafzgDD3XyiYZk8k9R?usp=sharing). 
    * For instructions, see this [UNRAVEL_commands.txt](https://docs.google.com/document/d/103njLFFiqHuf4flz3OlyHnf_Rauqj5gG_Ztfjk3y8NU/edit?usp=sharing) 
@@ -391,8 +391,8 @@ uc -m
 - [**cstats_sunburst**](unravel.cluster_stats.sunburst): Make CSVs for a sunburst plot of regional volumes.
 - [**cstats_find_incongruent_clusters**](unravel.cluster_stats.find_incongruent_clusters): Find clusters where the effect direction does not match the prediction of cstats_fdr (for validation of non-directional p value maps).
 - [**cstats_crop**](unravel.cluster_stats.crop): Crop clusters to a bounding box.
-- [**cstats_mean_IF**](unravel.cluster_stats.mean_intensity): Compute mean intensities for each cluster.
-- [**cstats_mean_IF_summary**](unravel.cluster_stats.mean_intensity_summary): Plot mean intensities for each cluster.
+- [**cstats_mean_intensity**](unravel.cluster_stats.mean_intensity): Compute mean intensities for each cluster.
+- [**cstats_mean_intensity_summary**](unravel.cluster_stats.mean_intensity_summary): Plot mean intensities for each cluster.
 - [**cstats_clusters**](unravel.cluster_stats.clusters): Make a cluster index image from a .nii.gz image.
 - [**effect_sizes**](unravel.cluster_stats.effect_sizes.effect_sizes): Calculate effect sizes for clusters.
 - [**effect_sizes_sex_abs**](unravel.cluster_stats.effect_sizes.effect_sizes_by_sex__absolute): Calculate absolute effect sizes by sex.
@@ -402,9 +402,8 @@ uc -m
 :::{tab-item} Region-wise stats
 - [**rstats**](unravel.region_stats.rstats): Compute regional cell counts, regional volumes, or regional cell densities.
 - [**rstats_summary**](unravel.region_stats.rstats_summary): Summarize regional cell densities.
-- [**rstats_mean_IF**](unravel.region_stats.rstats_mean_intensity): Compute mean immunofluo intensities for regions.
-- [**rstats_mean_IF_in_seg**](unravel.region_stats.rstats_mean_intensity_in_segmented_voxels): Compute mean immunofluo intensities in segmented voxels.
-- [**rstats_mean_IF_summary**](unravel.region_stats.rstats_mean_intensity_summary): Plot mean immunofluo intensities for regions.
+- [**rstats_mean_intensity**](unravel.region_stats.mean_intensity): Compute mean immunofluo intensities for regions.
+- [**rstats_mean_intensity_summary**](unravel.region_stats.mean_intensity_summary): Plot mean immunofluo intensities for regions.
 :::
 
 :::{tab-item} Image I/O
@@ -675,12 +674,12 @@ Overview of a typical workflow (voxel-wise analyses followed by cluster validati
 ## Training Ilastik
 
 Ilastik has two purposes for our typical workflow: 
-1) During registration, Ilastik is used to segment tissue, creating brain masks that refine registration of autofluo images and z-scoring of IF images. After training Ilastik, segmentation of 50 µm autolfluo images is automated with [**seg_brain_mask**](unravel.segment.brain_mask).
+1) During registration, Ilastik is used to segment tissue, creating brain masks that refine registration of autofluo images and z-scoring of fluo images. After training Ilastik, segmentation of 50 µm autolfluo images is automated with [**seg_brain_mask**](unravel.segment.brain_mask).
 ```{figure} _static/Ilastik_brain_mask_example.jpg
 :width: 70%
 :align: center
 ```
-2) During cluster validation, Ilastik labels c-Fos+ cells or other features of interest for quantification of cell or label densities within clusters from voxel-wise statistics. Segmentation of full-res IF images is automated with [**seg_ilastik**](unravel.segment.ilastik_pixel_classification).
+2) During cluster validation, Ilastik labels c-Fos+ cells or other features of interest for quantification of cell or label densities within clusters from voxel-wise statistics. Segmentation of full-res fluo images is automated with [**seg_ilastik**](unravel.segment.ilastik_pixel_classification).
 ```{figure} _static/Ilastik_c-Fos_example.jpg
 :width: 70%
 :align: center
@@ -961,7 +960,7 @@ vstats_z_score_cwd -mas $MASK
 
 ### `utils_agg_files`
 {py:mod}`unravel.utilities.aggregate_files_from_sample_dirs`
-* Aggregate pre-processed immunofluorescence (IF) images for voxel-wise stats
+* Aggregate pre-processed fluorescence images for voxel-wise stats
 ```bash
 utils_agg_files -i atlas_space/*_cFos_rb4_atlas_space_z.nii.gz [-td path/target_dir] [-d $DIRS]
 ```
@@ -1063,7 +1062,7 @@ vstats_whole_to_avg -i '*_cFos_rb4_atlas_space_z.nii.gz.nii.gz' -k 0.1 [-tp] [-a
 * Run voxel-wise stats using FSL's randomise_parallel command
 * Outputs saved in stats/
 ```bash
-# Run this in the folder with the input IF images (the current directory name will be prepended to outputs)
+# Run this in the folder with the input fluo images (the current directory name will be prepended to outputs)
 vstats -mas $MASK -a $ATLAS [-p 18000] [-k 0.1]
 # -p sets the number of permutations.
 # -k is for smoothing if inputs have not yet been smoothed (-k is the kernel size in mm)

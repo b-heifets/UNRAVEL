@@ -478,13 +478,13 @@ def main():
                 "alias": "rss"
             },
             "rstats_mean_intensity": {
-                "module": "unravel.region_stats.rstats_mean_intensity",
+                "module": "unravel.region_stats.mean_intensity",
                 "description": "Compute mean intensities for regions in atlas space.",
                 "common": True,
                 "alias": "rmi, rstats_mean_IF"
             },
             "rstats_mean_intensity_summary": {
-                "module": "unravel.region_stats.rstats_mean_intensity_summary",
+                "module": "unravel.region_stats.mean_intensity_summary",
                 "description": "Plot mean intensities for regions in atlas space.",
                 "common": True,
                 "alias": "rmis, rstats_mean_IF_summary"
