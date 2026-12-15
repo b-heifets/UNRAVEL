@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Quantify mean voxel intensity in each atlas region (raw IF or z-score).
+"""Quantify mean voxel intensity in each atlas region (raw intensity or z-score).
 
 Usage:
-    rstats_mean_IF -i '*.nii.gz' -a atlas.nii.gz [-mas brain_mask.nii.gz] [-r 12 34] [-mn z]
+    rstats_mean_intensity -i '*.nii.gz' -a atlas.nii.gz [-mas brain_mask.nii.gz] [-r 12 34] [-mn z]
 
-- Default measure IF writes legacy directory rstats_mean_IF/.
+- Default measure intensity writes legacy directory rstats_mean_intensity/.
 - -mn z writes regional_mean_z/; outputs always contain generic and legacy columns.
 - The same ROI index is reused for all samples; absent regions are not fabricated as zeros.
 """
@@ -34,8 +34,8 @@ def parse_args():
                      help='Region IDs; default all present in atlas and mask.')
     opt.add_argument('-mas', '--masks', nargs='*', action=SM,
                      help='Optional additional spatial mask(s), intersected.')
-    opt.add_argument('-mn', '--measure-name', default='IF', action=SM,
-                     help='Short output tag e.g. IF or z (default IF).')
+    opt.add_argument('-mn', '--measure-name', default='intensity', action=SM,
+                     help='Short output tag e.g. intensity or z (default intensity).')
     general = parser.add_argument_group('General arguments')
     general.add_argument('-v', '--verbose', action='store_true', default=False)
     return parser.parse_args()
@@ -72,12 +72,12 @@ def write_to_csv(rows, output):
     """Generic columns plus original rstats columns for older downstream tools."""
     with Path(output).open('w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=[
-            'Region_Intensity', 'Mean_IF_Intensity', 'region_ID', 'n_voxels', 'mean_intensity'
+            'Region_Intensity', 'Mean_Intensity', 'region_ID', 'n_voxels', 'mean_intensity'
         ])
         writer.writeheader()
         for r in rows:
             writer.writerow({
-                'Region_Intensity': r['region_ID'], 'Mean_IF_Intensity': r['mean_intensity'],
+                'Region_Intensity': r['region_ID'], 'Mean_Intensity': r['mean_intensity'],
                 'region_ID': r['region_ID'], 'n_voxels': r['n_voxels'],
                 'mean_intensity': r['mean_intensity']
             })
@@ -98,7 +98,7 @@ def main():
         masks.append(np.asarray(load_mask(path), dtype=bool))
     mask = np.logical_and.reduce(masks) if masks else None
     index = prepare_roi_index(atlas, allowed_primary=args.regions, mask=mask)
-    out = Path('rstats_mean_IF' if measure == 'IF' else f'regional_mean_{measure}')
+    out = Path('rstats_mean_intensity' if measure == 'intensity' else f'regional_mean_{measure}')
     out.mkdir(parents=True, exist_ok=True)
     write_measure_manifest(out, measure, analysis_type='region',
                            atlas=str(Path(args.atlas).resolve()), n_rois=len(index.counts))

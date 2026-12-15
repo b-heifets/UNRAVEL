@@ -143,7 +143,6 @@ cstats_mean_intensity_summary = "unravel.cluster_stats.mean_intensity_summary:ma
 cstats_mean_IF_summary = "unravel.cluster_stats.mean_intensity_summary:main"
 cmis = "unravel.cluster_stats.mean_intensity_summary:main"
 cstats_mean_intensity_prism = "unravel.cluster_stats.mean_intensity_prism:main"
-cstats_mean_IF_prism = "unravel.cluster_stats.mean_intensity_prism:main"
 cmip = "unravel.cluster_stats.mean_intensity_prism:main"
 cstats_clusters = "unravel.cluster_stats.clusters:main"
 clusters = "unravel.cluster_stats.clusters:main"

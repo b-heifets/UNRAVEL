@@ -1,4 +1,4 @@
-"""Descriptive cluster statistics and Prism exports; never select by a p-value."""
+"""All-cluster summaries and optional exploratory tests; never filter cluster IDs by p-value."""
 from itertools import combinations
 from pathlib import Path
 import re
@@ -123,7 +123,7 @@ def get_atlas_means(directory, ids, expected_map):
     if not set(df.cluster_ID) <= set(ids):
         raise ValueError('Atlas mean cluster IDs do not match the supplied map(s).')
 
-    # Preserve the measurement tag for css --descriptive; e.g., -mn z -> mean_z.
+    # Preserve the measurement tag for css --all-clusters; e.g., -mn z -> mean_z.
     measure = manifest.get('measure_name') if manifest else None
     if not measure:
         match = re.search(r'cluster_mean_(.+?)_', directory.name)
@@ -132,13 +132,89 @@ def get_atlas_means(directory, ids, expected_map):
     return df.set_index(['sample', 'cluster_ID'])
 
 
+
+def exploratory_cluster_tests(data, groups, test='auto', q=0.05, alternative='two-sided'):
+    """Test every original cluster; BH correction spans ROIs/comparisons per metric.
+
+    Results are exploratory when cluster selection and testing use the same
+    animals. Never use these p-values to define an independently validated ROI.
+    Missing/untestable cluster comparisons remain in the output as NaN rows.
+    """
+    from unravel.core.mean_intensity_common import pairwise_mean_tests, apply_fdr_to_tests
+
+    if not 0 < q < 1:
+        raise ValueError('FDR q must be strictly between 0 and 1.')
+    if len(groups) < 2:
+        raise ValueError('At least two groups are required.')
+    if test == 'auto':
+        test = 'ttest' if len(groups) == 2 else 'tukey'
+    if test not in {'ttest', 'tukey', 'dunnett'}:
+        raise ValueError(f'Unsupported exploratory test: {test}')
+    if alternative != 'two-sided' and test != 'dunnett':
+        raise ValueError('One-sided alternatives are supported only for Dunnett tests.')
+
+    planned = (list(combinations(groups, 2)) if test != 'dunnett'
+               else [(groups[0], group) for group in groups[1:]])
+    frames = []
+    for (metric, cid), frame in data.groupby(['metric', 'cluster_ID'], sort=True):
+        valid = frame.loc[np.isfinite(frame.value), ['condition', 'value']].copy()
+        counts = valid.groupby('condition').size().to_dict()
+        # Keep all originally requested comparisons even if a group is missing.
+        if any(counts.get(group, 0) < 2 for group in groups):
+            records = [dict(group1=a, group2=b, statistic=np.nan,
+                            **{'p-value': np.nan, 'p-adj': np.nan},
+                            n_group1=counts.get(a, 0), n_group2=counts.get(b, 0),
+                            mean_group1=valid.loc[valid.condition == a, 'value'].mean(),
+                            mean_group2=valid.loc[valid.condition == b, 'value'].mean(),
+                            diff_group2_minus_group1=(valid.loc[valid.condition == b, 'value'].mean() -
+                                                      valid.loc[valid.condition == a, 'value'].mean()),
+                            status='insufficient_data') for a, b in planned]
+            result = pd.DataFrame(records)
+        else:
+            ready = valid.rename(columns={'condition': 'group', 'value': 'mean_intensity'})
+            result = pairwise_mean_tests(ready, groups, test_type=test,
+                                         alternative=alternative).copy()
+            # The shared implementation emits both the raw and (when relevant)
+            # within-cluster-adjusted p values, with full precision.
+            if 'p-value' not in result:
+                result['p-value'] = np.nan
+            if 'p-adj' not in result:
+                result['p-adj'] = np.nan
+            result['status'] = 'ok'
+            pcol = 'p-value' if test == 'ttest' else 'p-adj'
+            result.loc[~np.isfinite(result[pcol]), 'status'] = 'not_testable'
+        result.insert(0, 'cluster_ID', int(cid))
+        result.insert(0, 'metric', str(metric))
+        result['test'] = test
+        result['alternative'] = alternative
+        frames.append(result)
+
+    if not frames:
+        raise ValueError('No clusters available for exploratory testing.')
+    result = pd.concat(frames, ignore_index=True)
+    # Do not pool unrelated metrics into a single multiple-testing family by
+    # default. Each metric's cluster × comparison hypotheses form one family.
+    corrected = []
+    for _, subset in result.groupby('metric', sort=False):
+        corrected.append(apply_fdr_to_tests(subset, q=q))
+    result = pd.concat(corrected, ignore_index=True)
+    # Tukey/Dunnett p-adj is already adjusted within each cluster.
+    result['reject_before_BH'] = (result['p-value'].fillna(result['p-adj']) < .05).fillna(False).astype(bool)
+    columns = ['metric', 'cluster_ID', 'test', 'alternative', 'group1', 'group2',
+               'n_group1', 'n_group2', 'mean_group1', 'mean_group2',
+               'diff_group2_minus_group1', 'statistic', 'p-value', 'p-adj',
+               'reject_before_BH', 'p-fdr', 'reject_fdr', 'fdr_q',
+               'significance_fdr', 'status']
+    return result.reindex(columns=columns)
+
+
 def run_descriptive(args, pattern='sample??'):
     if not args.cluster_maps or not args.sample_key:
-        raise ValueError('--descriptive requires -m cluster map(s) and -sk sample_key.csv.')
+        raise ValueError('--all-clusters requires -m cluster map(s) and -sk sample_key.csv.')
     if not args.metric and not args.mean_intensity_dir:
         raise ValueError('Specify -me metric output names and/or --mean-intensity-dir.')
     if args.higher_group or args.cluster_val_dirs or args.vstats_path:
-        raise ValueError('Use explicit -m in descriptive mode; -hg, -cvd and -vd are legacy validation options.')
+        raise ValueError('Use explicit -m in all-clusters mode; -hg, -cvd and -vd are legacy validation options.')
     maps=[Path(p).resolve(strict=True) for p in args.cluster_maps]
     if len(maps)>2 or len(set(maps))!=len(maps):
         raise ValueError('Provide one bilateral/unilateral map or separate LH and RH maps.')
@@ -232,6 +308,15 @@ def run_descriptive(args, pattern='sample??'):
     atomic_write(out/'individual_data.csv',df=data)
     atomic_write(out/'group_summary.csv',df=group_stats)
     atomic_write(out/'effect_sizes.csv',df=effects)
+    chosen_test = getattr(args, 'test', None)
+    if chosen_test:
+        tests = exploratory_cluster_tests(data, groups, test=chosen_test,
+                                          q=args.q, alternative=args.alternate)
+        atomic_write(out/'exploratory_tests.csv', df=tests)
+        print(f'    Exploratory tests written for {len(tests)} cluster comparisons '
+              f'({int(tests.reject_fdr.sum())} passing per-metric BH-FDR at q={args.q:g}).')
+        print('    [yellow]Caution:[/] Tests on ROIs discovered in the same animals '
+              'are descriptive/exploratory, not independent confirmation.')
     for metric,df in data.groupby('metric',sort=False):
         # Prism-friendly wide table: one column per animal, group/sample headers.
         wide=df.pivot(index='cluster_ID',columns=['condition','sample'],values='value')
@@ -241,8 +326,12 @@ def run_descriptive(args, pattern='sample??'):
         wide.to_csv(out/'prism'/f'{metric}_summary.csv')
     atomic_write(out/'summary_manifest.json',json.dumps(dict(cluster_maps=[file_stamp(p) for p in maps],
                  sample_key=file_stamp(args.sample_key),groups=groups,metrics=metrics,mean_intensity_dir=str(args.mean_intensity_dir or ''),mean_intensity_map=str(mean_map) if args.mean_intensity_dir else None, mean_intensity_tag=atlas_metric_tag if args.mean_intensity_dir else None,
-                 interpretation='Descriptive; ROIs selected upstream, no significance filtering.'),indent=2))
-    print(f'    Saved descriptive summaries for {len(ids)} clusters to {out}')
+                 test=(('ttest' if len(groups)==2 else 'tukey') if chosen_test=='auto' else chosen_test),
+                 fdr_q=args.q if chosen_test else None,
+                 correction_family='Across clusters and group comparisons, separately per metric' if chosen_test else None,
+                 interpretation=('Exploratory cluster-level tests on same-animal ROIs; p-values may be selection-biased. All original clusters retained.'
+                                 if chosen_test else 'Descriptive; ROIs selected upstream, no significance filtering.')),indent=2))
+    print(f'    Saved all-cluster summaries for {len(ids)} clusters to {out}')
     if (data.status!='ok').any():
         print(f'    [yellow]{int((data.status!="ok").sum())} missing/nonfinite measurements; see individual_data.csv.[/]')
     return out,ids,maps

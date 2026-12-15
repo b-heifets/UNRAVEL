@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 
 """
-Summarize and plot mean voxel intensities (e.g. raw IF or standardized z-scores) in clusters.
+Summarize and plot mean voxel intensities (e.g. raw intensity or standardized z-scores) in clusters.
 
 This script handles two input schemas:
 
-Cluster-only CSVs from ``cstats_mean_IF``:
+Cluster-only CSVs from ``cstats_mean_intensity``:
     sample, cluster_ID, n_voxels, mean_intensity
 
-Cluster-region CSVs from ``cstats_mean_IF -a atlas.nii.gz``:
+Cluster-region CSVs from ``cstats_mean_intensity -a atlas.nii.gz``:
     sample, cluster_ID, region_ID, n_voxels, mean_intensity
 
 Outputs:
-    - cluster_mean_IF_summary/cluster_<cluster_id>.pdf
-    - cluster_region_mean_IF_summary/cluster_<cluster_id>_region_<region_id>.pdf
+    - cluster_mean_intensity_summary/cluster_<cluster_id>.pdf
+    - cluster_region_mean_intensity_summary/cluster_<cluster_id>_region_<region_id>.pdf
     - Summary CSV with t-test, Tukey, or Dunnett results
     - Wide group summary (N, mean, SD, SEM, differences, Hedges g)
     - Optional group-mean heatmap (PDF), centered within each cluster or cluster-region pair
@@ -36,11 +36,11 @@ Note:
 
 Usage for cluster-only t-tests:
 -------------------------------
-    cstats_mean_IF_summary --order Control Treatment --labels Control Treatment -t ttest [-v]
+    cstats_mean_intensity_summary --order Control Treatment --labels Control Treatment -t ttest [-v]
 
 Usage for cluster-region Dunnett tests:
 ---------------------------------------
-    cstats_mean_IF_summary \\
+    cstats_mean_intensity_summary \\
         --order Saline MBDB MDAI RMDMA SMDMA \\
         --labels Saline MBDB MDAI R-MDMA S-MDMA \\
         -t dunnett \\
@@ -51,7 +51,7 @@ Usage for cluster-region Dunnett tests:
 
 Usage with optional region LUT:
 -------------------------------
-    cstats_mean_IF_summary \\
+    cstats_mean_intensity_summary \\
         --order Saline MBDB MDAI RMDMA SMDMA \\
         --labels Saline MBDB MDAI R-MDMA S-MDMA \\
         -t dunnett \\
@@ -172,12 +172,12 @@ def parse_args():
                       help='Optional BH-FDR across all tested cluster/region comparisons; default no cluster-level FDR.')
 
     opts.add_argument('-mn', '--measure-name', action=SM, default=None,
-                      help='Short measurement tag (z, IF, raw). Default: read from cmi manifest or input folder; otherwise IF.')
+                      help='Short measurement tag (z, intensity, raw). Default: read from cmi manifest or input folder; otherwise "intensity".')
 
     opts.add_argument('-a', '--atlas', default=os.environ.get('ATLAS') or None, action=SM,
                       help='Atlas for whole-cluster anatomy. Default: $ATLAS if set.')
     opts.add_argument('--cluster-index', action=SM,
-                      help='Cluster index for anatomy. Default: source from mean_intensity_manifest.json (or legacy mean_IF_manifest.json).')
+                      help='Cluster index for anatomy. Default: source from mean_intensity_manifest.json (or legacy mean_intensity_manifest.json).')
     opts.add_argument('--heatmap', action='store_true',
                       help='Save a heatmap of group means centered within each cluster.')
 
@@ -196,7 +196,7 @@ def resolve_measure_name(explicit):
     """Prefer explicit tag; otherwise infer from cmi metadata or its directory name."""
     if explicit is not None:
         return validate_measure_name(explicit)
-    manifest = next((f for f in (Path('mean_intensity_manifest.json'), Path('mean_IF_manifest.json')) if f.is_file()), None)
+    manifest = next((f for f in (Path('mean_intensity_manifest.json'), Path('mean_intensity_manifest.json')) if f.is_file()), None)
     if manifest is not None:
         try:
             measure = json.loads(manifest.read_text()).get('measure_name')
@@ -205,7 +205,7 @@ def resolve_measure_name(explicit):
         except (ValueError, TypeError, OSError):
             pass
     match = re.match(r'^cluster(?:_region)?_mean_(.+?)_.+$', Path.cwd().name)
-    return validate_measure_name(match.group(1) if match else 'IF')
+    return validate_measure_name(match.group(1) if match else 'intensity')
 
 
 def default_ylabel(measure):
@@ -313,7 +313,7 @@ def resolve_cluster_index(explicit=None):
     """Use the exact cluster index recorded by cmi, unless explicitly overridden."""
     if explicit:
         return Path(explicit).expanduser().resolve(strict=True)
-    manifest = next((f for f in (Path('mean_intensity_manifest.json'), Path('mean_IF_manifest.json')) if f.is_file()), None)
+    manifest = next((f for f in (Path('mean_intensity_manifest.json'), Path('mean_intensity_manifest.json')) if f.is_file()), None)
     if manifest is None:
         raise FileNotFoundError('No mean-intensity manifest found; supply --cluster-index.')
     stamp = json.loads(manifest.read_text()).get('cluster_map')
@@ -439,11 +439,11 @@ def load_all_data():
 
     # For backward compatibility
     if "mean_intensity" not in df.columns:
-        if "mean_IF_intensity" in df.columns:
-            df["mean_intensity"] = df["mean_IF_intensity"]
+        if "mean_intensity_intensity" in df.columns:
+            df["mean_intensity"] = df["mean_intensity_intensity"]
         else:
             raise KeyError(
-                "Input CSVs must contain mean_intensity or mean_IF_intensity."
+                "Input CSVs must contain mean_intensity or mean_intensity_intensity."
             )
 
     return df
@@ -764,11 +764,11 @@ def plot_data(
     labels=None,
     test_type="tukey",
     alt="two-sided",
-    ylabel="Mean IF Intensity",
+    ylabel="Mean intensity",
     region_lut=None,
     symbol_alpha=0.5,
     anatomy=None,
-    measure_name="IF",
+    measure_name="intensity",
     fdr_results=None,
 ):
     """Plot data and return stats for one cluster or cluster-region pair."""

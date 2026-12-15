@@ -3,18 +3,20 @@
 """
 Use ``cstats_summary`` (``css``) to summarize cluster quantification.
 
-Use --descriptive for same-animal exploratory ROIs: all supplied cluster IDs
-are retained, animal-level values and effect sizes are exported, and no
-cluster-level significance tests are run. Specify -m and -sk explicitly.
+Use --all-clusters to retain every cluster in the
+supplied map. Export per-animal values and descriptive effect sizes; optionally
+run exploratory t-tests, Tukey HSD, or Dunnett comparisons with -t/--test.
+All clusters remain in outputs regardless of p-values. Specify -m and -sk.
 For paired LH/RH maps, pool within animal; a single bilateral map is preferred.
 
-Legacy validation mode (without --descriptive) retains the original pipeline.
+Legacy validation mode (without --all-clusters) retains the original pipeline.
 Use separate working directories for each comparison and metric.
 
 Usage:
 ------
-    css --descriptive -m cluster_index.nii.gz -sk sample_key.csv -g Control SD -me label_density mean_in_cluster_rb20 -d /path/to/samples
-    css --descriptive -m cluster_index.nii.gz -sk sample_key.csv -g Control SD --mean-intensity-dir cluster_mean_z_dir
+    css --all-clusters -m cluster_index.nii.gz -sk sample_key.csv -g Control SD -me label_density mean_in_cluster_rb20 -d /path/to/samples
+    css --all-clusters -m cluster_index.nii.gz -sk sample_key.csv -g Control SD -me label_density mean_in_cluster_rb20 -d /path/to/samples -t ttest -q 0.05
+    css --all-clusters -m cluster_index.nii.gz -sk sample_key.csv -g Control SD --mean-intensity-dir cluster_mean_z_dir
     css -c cluster_summary.ini -cvd 'comparison_q*' -vd path/vstats -sk sample_key.csv -g Control SD -me cell_density -d /path/to/samples
 """
 
@@ -58,8 +60,15 @@ def parse_args():
     cstats.add_argument('-cp', '--condition_prefixes', help='Condition prefixes to group related data (optional for cstats)',  nargs='*', default=None, action=SM)
     cstats.add_argument('-hg', '--higher_group', help='Optional. Expected higher-mean group for directional validation in cstats.', default=None, action=SM)
 
-    desc = parser.add_argument_group('Optional descriptive mode')
-    desc.add_argument('--descriptive', action='store_true', help='Retain supplied clusters; export descriptive statistics without tests')
+    desc = parser.add_argument_group('All-cluster analysis (descriptive or exploratory)')
+    desc.add_argument('--all-clusters', action='store_true',
+                      help='Retain every cluster and export individual/group summaries; optional -t adds exploratory tests.')
+    desc.add_argument('-t', '--test', choices=['auto', 'ttest', 'tukey', 'dunnett'],
+                      help='Optional exploratory test for every cluster (auto: ttest for two groups, Tukey for three or more). No tests by default.', action=SM)
+    desc.add_argument('-q', '--q', type=float, default=0.05, action=SM,
+                      help='BH-FDR threshold across all clusters and comparisons within each metric. Default: 0.05.')
+    desc.add_argument('-alt', '--alternate', default='two-sided', choices=['two-sided', 'less', 'greater'], action=SM,
+                      help='Dunnett alternative (t-tests/Tukey are two-sided). Default: two-sided.')
     desc.add_argument('-m', '--cluster-maps', nargs='*', help='Exact cluster map used for cq; or matching LH and RH maps', action=SM)
     desc.add_argument('--mean-intensity-dir', '--mean-if-dir', dest='mean_intensity_dir', help='Optional cluster-only cstats_mean_intensity CSV directory (legacy --mean-if-dir also accepted).', action=SM)
     desc.add_argument('--mean-intensity-map', '--mean-if-map', dest='mean_intensity_map', help='Exact atlas-space cluster map used by cmi if different from the native quantification map.', action=SM)
@@ -105,9 +114,15 @@ def main():
     Configuration.verbose = args.verbose
     verbose_start_msg()
 
-    if args.descriptive:
+    if not 0 < args.q < 1:
+        raise ValueError('--q must be strictly between 0 and 1.')
+    if not args.all_clusters and args.test:
+        raise ValueError('--test requires --all-clusters.')
+    if args.alternate != 'two-sided' and args.test != 'dunnett':
+        raise ValueError('-alt less/greater requires -t dunnett.')
+    if args.all_clusters:
         from unravel.cluster_stats.descriptive import run_descriptive, map_ids
-        # Descriptive mode does not need the legacy config unless anatomy is requested.
+        # All-cluster mode does not need the legacy config unless anatomy is requested.
         out, ids, maps = run_descriptive(args)
         if args.anatomy:
             cfg = load_config(args.config)
