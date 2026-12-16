@@ -7,7 +7,6 @@ to quantify labeled atlas-space clusters in native tissue space.
 Metrics: cell_density (cells/mm3), label_density (%), mean_in_cluster,
 mean_in_seg_in_cluster. Multiple metrics and named intensity images are supported.
 Mirror unilateral clusters first if the voxel-wise analysis used bilateral averages.
-Use ``cstats_summary --descriptive`` for same-animal characterization, not validation.
 
 Outputs: sample??/clusters/<cluster_map>/<metric>[_<tag>]_data.csv and
 quantification_manifest.json. Existing matching results are reused; -f reruns.

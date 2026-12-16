@@ -8,6 +8,10 @@ supplied map. Export per-animal values and descriptive effect sizes; optionally
 run exploratory t-tests, Tukey HSD, or Dunnett comparisons with -t/--test.
 All clusters remain in outputs regardless of p-values. Specify -m and -sk.
 For paired LH/RH maps, pool within animal; a single bilateral map is preferred.
+Use --sample-hemisphere sample29=LH to use only the specified hemisphere for
+an animal with a technically unusable contralateral hemisphere. Repeat the
+option for additional animals. Quantify the matching unilateral map with cq
+first. The animal contributes one value per cluster and metric.
 
 Legacy validation mode (without --all-clusters) retains the original pipeline.
 Use separate working directories for each comparison and metric.
@@ -70,6 +74,8 @@ def parse_args():
     desc.add_argument('-alt', '--alternate', default='two-sided', choices=['two-sided', 'less', 'greater'], action=SM,
                       help='Dunnett alternative (t-tests/Tukey are two-sided). Default: two-sided.')
     desc.add_argument('-m', '--cluster-maps', nargs='*', help='Exact cluster map used for cq; or matching LH and RH maps', action=SM)
+    desc.add_argument('--sample-hemisphere', action='append', default=[],
+                      help='Use one hemisphere for a sample (e.g., sample29=LH); repeat for other samples. Requires matching unilateral cq outputs and --all-clusters.')
     desc.add_argument('--mid', '--mean-intensity-dir', dest='mean_intensity_dir', help='Optional cluster-only cstats_mean_intensity CSV directory.', action=SM)
     desc.add_argument('--mim', '--mean-intensity-map', dest='mean_intensity_map', help='Exact atlas-space cluster map used by cmi if different from the native quantification map.', action=SM)
     desc.add_argument('--mit', '--mean-intensity-tag', dest='mean_intensity_tag', default=None, help='Metric label for atlas-space mean intensity; default inferred from the cmi manifest or folder name.', action=SM)
@@ -116,6 +122,8 @@ def main():
 
     if not 0 < args.q < 1:
         raise ValueError('--q must be strictly between 0 and 1.')
+    if args.sample_hemisphere and not args.all_clusters:
+        raise ValueError('--sample-hemisphere requires --all-clusters.')
     if not args.all_clusters and args.test:
         raise ValueError('--test requires --all-clusters.')
     if args.alternate != 'two-sided' and args.test != 'dunnett':

@@ -208,6 +208,64 @@ def exploratory_cluster_tests(data, groups, test='auto', q=0.05, alternative='tw
     return result.reindex(columns=columns)
 
 
+def resolve_sample_hemispheres(specs, maps, sides, ids, samples, selected_animals, metrics):
+    """Resolve explicit native-space overrides without changing the default maps.
+
+    A single bilateral map must have matching _LH and _RH siblings whose
+    disjoint label-wise union exactly reconstructs the bilateral map. For an
+    explicit pair of unilateral maps, use the supplied map for the chosen side.
+    """
+    overrides = {}
+    for spec in specs or []:
+        animal, sep, side = spec.partition('=')
+        if not sep or not animal or side not in ('LH', 'RH'):
+            raise ValueError(f'Invalid --sample-hemisphere {spec!r}; expected sample29=LH or sample29=RH.')
+        if animal in overrides:
+            raise ValueError(f'Duplicate hemisphere override for {animal}.')
+        if animal not in selected_animals or animal not in samples:
+            raise ValueError(f'Hemisphere override sample {animal} is not in the selected groups and sample directories.')
+        overrides[animal] = side
+    if not overrides:
+        return {}, {}
+    if not metrics:
+        raise ValueError('--sample-hemisphere requires native-space metrics (-me).')
+    if len(maps) == 2 and set(sides) == {'LH', 'RH'}:
+        side_maps = dict(zip(sides, maps))
+    elif len(maps) == 1 and maps[0].name.endswith('_bilateral.nii.gz'):
+        bilateral = maps[0]
+        stem = bilateral.name.removesuffix('_bilateral.nii.gz')
+        side_maps = {side: bilateral.with_name(f'{stem}_{side}.nii.gz').resolve(strict=True)
+                     for side in ('LH', 'RH')}
+        ref = nib.load(str(bilateral))
+        whole = np.asanyarray(ref.dataobj)
+        halves = []
+        for side, path in side_maps.items():
+            img = nib.load(str(path))
+            if img.shape != ref.shape or not np.allclose(img.affine, ref.affine, rtol=0, atol=1e-5):
+                raise ValueError(f'{side} map grid differs from bilateral map: {path}')
+            labels = np.asanyarray(img.dataobj)
+            if not np.array_equal(ids, map_ids(path)):
+                raise ValueError(f'{side} map must contain the same cluster IDs: {path}')
+            halves.append(labels)
+        lh, rh = halves
+        if np.any((lh != 0) & (rh != 0)) or not np.array_equal(np.where(lh != 0, lh, rh), whole):
+            raise ValueError('LH/RH maps must be disjoint and reconstruct the bilateral cluster index exactly.')
+    else:
+        raise ValueError('--sample-hemisphere requires a *_bilateral.nii.gz map with LH/RH siblings or an explicit LH/RH pair.')
+    selected_maps = {animal: side_maps[side] for animal, side in overrides.items()}
+    # Fail rather than silently omitting an explicitly requested sample.
+    for animal, path in selected_maps.items():
+        folder = samples[animal] / 'clusters' / cluster_dir_name(path)
+        manifest = read_manifest(folder / 'quantification_manifest.json')
+        for metric in metrics:
+            csv = folder / (metric + '_data.csv')
+            if not csv.is_file():
+                raise FileNotFoundError(f'Hemisphere override requires cq output: {csv}')
+            if not manifest.get(str(csv.resolve())):
+                raise ValueError(f'Hemisphere override requires matching cq provenance: {csv}')
+    return overrides, selected_maps
+
+
 def run_descriptive(args, pattern='sample??'):
     if not args.cluster_maps or not args.sample_key:
         raise ValueError('--all-clusters requires -m cluster map(s) and -sk sample_key.csv.')
@@ -259,9 +317,21 @@ def run_descriptive(args, pattern='sample??'):
     metrics=list(dict.fromkeys(args.metric or []))
     if any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', m) for m in metrics):
         raise ValueError('Use metric output names without _data.csv or paths.')
+    overrides, override_maps = resolve_sample_hemispheres(
+        getattr(args, 'sample_hemisphere', None), maps, sides, ids, samples,
+        set(key.dir_name), metrics)
+    for animal, side in overrides.items():
+        print(f'    {animal}: {side}-only native quantification ({override_maps[animal].name}); one observation per animal.')
     for animal,condition in key[['dir_name','condition']].itertuples(index=False,name=None):
+        animal_maps = [override_maps[animal]] if animal in overrides else maps
+        animal_sides = [overrides[animal]] if animal in overrides else sides
         for metric in metrics:
-            loaded=[read_native(samples[animal],p,metric,ids) if animal in samples else None for p in maps]
+            loaded=[read_native(samples[animal],p,metric,ids) if animal in samples else None for p in animal_maps]
+            if animal in overrides:
+                if any(x is None for x in loaded):
+                    raise ValueError(f'Missing hemisphere override data for {animal}, {metric}.')
+                if set(loaded[0][0].index) != set(ids):
+                    raise ValueError(f'Incomplete hemisphere override cluster IDs for {animal}, {metric}; rerun cq.')
             if any(x is None for x in loaded):
                 for cid in ids:
                     rows.append(dict(metric=metric,cluster_ID=cid,sample=animal,condition=condition,value=np.nan,
@@ -273,7 +343,7 @@ def run_descriptive(args, pattern='sample??'):
             schema=schemas[0]
             for cid in ids:
                 parts=[]
-                for (df,_),side in zip(loaded,sides):
+                for (df,_),side in zip(loaded,animal_sides):
                     if cid not in df.index:
                         parts=[];break
                     part=df.loc[cid].to_dict()
@@ -299,6 +369,16 @@ def run_descriptive(args, pattern='sample??'):
                                  value=value,support=support,cluster_volume=np.nan,
                                  status='ok' if np.isfinite(value) else 'missing_or_nonfinite'))
     data=pd.DataFrame(rows)
+    if overrides:
+        # Record actual measurement coverage. No imputed support, volume or N.
+        native = data.metric.isin(metrics)
+        default_side = ('bilateral' if len(maps) == 2 or maps[0].name.endswith('_bilateral.nii.gz')
+                        else sides[0] or 'unspecified')
+        data['native_hemisphere'] = ''
+        data['native_cluster_maps'] = ''
+        data.loc[native, 'native_hemisphere'] = data.loc[native, 'sample'].map(overrides).fillna(default_side)
+        map_names = {animal: json.dumps([str(path)]) for animal, path in override_maps.items()}
+        data.loc[native, 'native_cluster_maps'] = data.loc[native, 'sample'].map(map_names).fillna(json.dumps([str(p) for p in maps]))
     if data.duplicated(['metric','cluster_ID','sample']).any():
         raise ValueError('Duplicate metric/sample/cluster rows; choose distinct metric tags.')
     name=cluster_dir_name(maps[0]);name=re.sub(r'_(LH|RH)$','',name) if len(maps)==2 else name
@@ -325,6 +405,9 @@ def run_descriptive(args, pattern='sample??'):
         (out/'prism').mkdir(exist_ok=True)
         wide.to_csv(out/'prism'/f'{metric}_summary.csv')
     atomic_write(out/'summary_manifest.json',json.dumps(dict(cluster_maps=[file_stamp(p) for p in maps],
+                 sample_hemispheres=overrides,
+                 sample_hemisphere_maps={animal: file_stamp(path) for animal, path in override_maps.items()},
+                 hemisphere_policy='Use observed hemisphere only; do not duplicate animals, support, or volume.' if overrides else None,
                  sample_key=file_stamp(args.sample_key),groups=groups,metrics=metrics,mean_intensity_dir=str(args.mean_intensity_dir or ''),mean_intensity_map=str(mean_map) if args.mean_intensity_dir else None, mean_intensity_tag=atlas_metric_tag if args.mean_intensity_dir else None,
                  test=(('ttest' if len(groups)==2 else 'tukey') if chosen_test=='auto' else chosen_test),
                  fdr_q=args.q if chosen_test else None,
