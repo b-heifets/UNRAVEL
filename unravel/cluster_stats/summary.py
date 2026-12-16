@@ -13,6 +13,10 @@ an animal with a technically unusable contralateral hemisphere. Repeat the
 option for additional animals. Quantify the matching unilateral map with cq
 first. The animal contributes one value per cluster and metric.
 
+Use --plots with --all-clusters to render individual plots and heatmaps.
+Use --plot-only SUMMARY_DIR to render saved summaries without rerunning statistics.
+--plot-clusters selects display IDs only; all original tests remain unchanged.
+
 Legacy validation mode (without --all-clusters) retains the original pipeline.
 Use separate working directories for each comparison and metric.
 
@@ -21,6 +25,8 @@ Usage:
     css --all-clusters -m cluster_index.nii.gz -sk sample_key.csv -g Control SD -me label_density mean_in_cluster_rb20 -d /path/to/samples
     css --all-clusters -m cluster_index.nii.gz -sk sample_key.csv -g Control SD -me label_density mean_in_cluster_rb20 -d /path/to/samples -t ttest -q 0.05
     css --all-clusters -m cluster_index.nii.gz -sk sample_key.csv -g Control SD --mean-intensity-dir cluster_mean_z_dir
+    css --plot-only descriptive/cluster_map --plot-clusters 1 3 7 -j 4
+    css --plot-only descriptive/cluster_map --heatmap-only --plot-contrast SD Control
     css -c cluster_summary.ini -cvd 'comparison_q*' -vd path/vstats -sk sample_key.csv -g Control SD -me cell_density -d /path/to/samples
 """
 
@@ -46,7 +52,7 @@ def parse_args():
 
     reqs = parser.add_argument_group('Required arguments')
     reqs.add_argument('-c', '--config', help='Path to the config.ini file. Default: unravel/cluster_stats/summary.ini', default=Path(__file__).parent / 'summary.ini', action=SM)
-    reqs.add_argument('-g', '--groups', help='Ordered groups; descriptive mode reports pairwise differences, legacy mode runs tests', required=True, nargs='*', action=SM)
+    reqs.add_argument('-g', '--groups', help='Ordered groups (required except --plot-only); descriptive mode reports pairwise differences, legacy mode runs tests', required=False, nargs='*', action=SM)
 
     # cstats_org_data -d <list of experiment directories> -cvd '*' -td <target_dir> -vd <path/vstats_dir> -v
     cstats_org_data = parser.add_argument_group('Optional args for cstats_org_data')
@@ -84,6 +90,21 @@ def parse_args():
     desc.add_argument('--anatomy-mirror', action='store_true', help='Mirror a unilateral anatomy map for the 3D model only')
     desc.add_argument('--anatomy-map', help='Optional atlas-space map for anatomy (same IDs; e.g., unilateral original)', action=SM)
 
+    plots = parser.add_argument_group('Optional plotting arguments')
+    plots.add_argument('--plots', action='store_true', help='Render cluster PDFs and heatmaps after all-cluster summaries.')
+    plots.add_argument('--plot-only', action=SM, help='Existing css summary directory; render plots without recomputing summaries, tests, or anatomy.')
+    plots.add_argument('--plot-clusters', '--cluster-ids', nargs='+', type=int, action=SM,
+                       help='Cluster IDs to display only (default all). Does not change test families.')
+    plots.add_argument('--plot-metrics', nargs='+', action=SM, help='Metric names to display only (default all saved metrics).')
+    plots.add_argument('--heatmap-only', action='store_true', help='Skip individual PDFs, retain heatmaps.')
+    plots.add_argument('--plot-contrast', nargs=2, action=SM,
+                       help='Effect heatmap: first group minus second. Comma-separated groups pool animals descriptively; pooled tests are not inferred. Default all group pairs.')
+    plots.add_argument('--plot-p-values', choices=['fdr', 'within-cluster', 'none'], default='fdr', action=SM,
+                       help='Significance brackets from saved tests: BH-FDR (default), within-cluster tests, or none.')
+    plots.add_argument('--plot-anatomy', action=SM, help='Optional matching cmis cluster_anatomy.csv; otherwise read the saved css anatomy table if present.')
+    plots.add_argument('--plot-lut', action=SM, help='Atlas info LUT for saved anatomy table labels/colors. Default: configured LUT or CCFv3-2020_info.csv.')
+    plots.add_argument('-j', '--jobs', type=int, default=1, action=SM, help='Parallel PDF rendering processes. Default: 1.')
+
     general = parser.add_argument_group('General arguments')
     general.add_argument('-v', '--verbose', help='Increase verbosity. Default: False', action='store_true', default=False)
 
@@ -120,6 +141,29 @@ def main():
     Configuration.verbose = args.verbose
     verbose_start_msg()
 
+    plot_requested = args.plots or args.plot_only is not None
+    if args.jobs < 1:
+        raise ValueError('-j must be at least 1.')
+    if not plot_requested and (args.plot_clusters or args.plot_metrics or args.heatmap_only
+                               or args.plot_contrast or args.plot_anatomy or args.plot_lut
+                               or args.plot_p_values != 'fdr' or args.jobs != 1):
+        raise ValueError('Plot options require --plots or --plot-only.')
+    if args.plot_only is not None:
+        if (args.plots or args.all_clusters or args.anatomy or args.anatomy_mirror
+                or args.cluster_maps or args.sample_hemisphere or args.test or args.sample_key
+                or args.dirs or args.metric or args.mean_intensity_dir or args.mean_intensity_map
+                or args.mean_intensity_tag or args.anatomy_map or args.descriptive_output
+                or args.condition_prefixes or args.higher_group or args.cluster_val_dirs or args.vstats_path
+                or args.q != 0.05 or args.alternate != 'two-sided'):
+            raise ValueError('--plot-only reads a saved summary; do not combine it with analysis options.')
+        from unravel.cluster_stats.summary_plots import render_summary_plots
+        render_summary_plots(args.plot_only, args)
+        verbose_end_msg()
+        return
+    if not args.groups:
+        raise ValueError('Specify -g/--groups unless using --plot-only.')
+    if args.plots and not args.all_clusters:
+        raise ValueError('--plots requires --all-clusters.')
     if not 0 < args.q < 1:
         raise ValueError('--q must be strictly between 0 and 1.')
     if args.sample_hemisphere and not args.all_clusters:
@@ -159,6 +203,9 @@ def main():
                 run_script('cstats_legend', ['-i', *tables, '-csv', cfg.index.info_csv_path])
         elif args.anatomy_mirror:
             raise ValueError('--anatomy-mirror requires --anatomy.')
+        if args.plots:
+            from unravel.cluster_stats.summary_plots import render_summary_plots
+            render_summary_plots(out, args, default_lut=cfg.index.info_csv_path if args.anatomy else None)
         verbose_end_msg()
         return
     if not args.metric or len(args.metric) != 1:
