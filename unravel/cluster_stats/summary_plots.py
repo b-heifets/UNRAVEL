@@ -252,6 +252,72 @@ def contrast_effects(data,effects,ids,metrics,higher,lower):
     return out
 
 
+def cross_metric_comparison(data, tests, panels, metrics, reference='label_density'):
+    """Summarize saved effects and FDR screening; never refit or recorrect tests.
+
+    Compare metric-specific rates on all testable displayed clusters, and on
+    clusters with identical contributing animals for both metrics. For pooled
+    contrasts no saved pairwise test corresponds to the pooled comparison.
+    """
+    rows, details = [], []
+    for higher, lower, effects in panels:
+        pooled = len(higher) != 1 or len(lower) != 1
+        pair_tests = tests.iloc[:0].copy()
+        if not pooled and not tests.empty:
+            h, l = higher[0], lower[0]
+            pair_tests = tests.loc[((tests.group1 == h) & (tests.group2 == l)) |
+                                   ((tests.group1 == l) & (tests.group2 == h))]
+        observed = data.loc[data.condition.isin(higher + lower) & np.isfinite(data.value)]
+        support = observed.groupby(['cluster_ID', 'metric']).apply(
+            lambda f: frozenset(zip(f.condition, f['sample']))).to_dict()
+        test_support = data.loc[np.isfinite(data.value)].groupby(['cluster_ID', 'metric']).apply(
+            lambda f: frozenset(zip(f.condition, f['sample']))).to_dict()
+        lookup = {(r.cluster_ID, r.metric): r for _, r in pair_tests.iterrows()}
+        for metric in metrics:
+            metric_details = []
+            for cid in effects.index:
+                g = effects.loc[cid, metric]
+                ref_g = effects.loc[cid, reference] if reference in effects else np.nan
+                t = lookup.get((cid, metric)); rt = lookup.get((cid, reference))
+                p = float(t['p-fdr']) if t is not None else np.nan
+                rp = float(rt['p-fdr']) if rt is not None else np.nan
+                match = bool(reference in effects and support.get((cid, metric)) and
+                             support.get((cid, metric)) == support.get((cid, reference)))
+                same_test_animals = match and (t is None or t.test == 'ttest' or
+                    test_support.get((cid, metric)) == test_support.get((cid, reference)))
+                r = dict(cluster_ID=cid, metric=metric, first_groups=','.join(higher),
+                         second_groups=','.join(lower), pooled=pooled,
+                         hedges_g=g, reference_metric=reference, reference_hedges_g=ref_g,
+                         same_animals=match, same_test_animals=same_test_animals, p_fdr=p, reference_p_fdr=rp,
+                         reject_fdr=bool(t.reject_fdr) if np.isfinite(p) else None,
+                         reference_reject_fdr=bool(rt.reject_fdr) if np.isfinite(rp) else None)
+                metric_details.append(r)
+            details.extend(metric_details)
+            f = pd.DataFrame(metric_details)
+            finite = f.loc[np.isfinite(f.hedges_g)]
+            testable = f.loc[np.isfinite(f.p_fdr)]
+            paired_effects = f.loc[f.same_animals & np.isfinite(f.hedges_g) & np.isfinite(f.reference_hedges_g)]
+            paired_tests = f.loc[f.same_test_animals & np.isfinite(f.p_fdr) & np.isfinite(f.reference_p_fdr)]
+            n_test = len(testable); n_reject = int(testable.reject_fdr.sum()) if n_test else 0
+            n_pair = len(paired_tests)
+            rows.append(dict(metric=metric, first_groups=','.join(higher), second_groups=','.join(lower),
+                pooled=pooled, n_clusters=len(f), n_effects=len(finite),
+                mean_hedges_g=finite.hedges_g.mean(), median_hedges_g=finite.hedges_g.median(),
+                median_abs_hedges_g=finite.hedges_g.abs().median(),
+                n_fdr_testable=n_test, n_fdr_rejected=n_reject if n_test else np.nan,
+                fdr_rejection_percent=100*n_reject/n_test if n_test else np.nan,
+                reference_metric=reference, n_matched_effects=len(paired_effects),
+                median_paired_abs_g_difference=(paired_effects.hedges_g.abs()-paired_effects.reference_hedges_g.abs()).median(),
+                median_paired_signed_g_difference=(paired_effects.hedges_g-paired_effects.reference_hedges_g).median(),
+                n_larger_abs_g=int((paired_effects.hedges_g.abs()>paired_effects.reference_hedges_g.abs()).sum()) if len(paired_effects) else np.nan,
+                n_matched_fdr_tests=n_pair,
+                matched_metric_fdr_rejected=int(paired_tests.reject_fdr.sum()) if n_pair else np.nan,
+                matched_reference_fdr_rejected=int(paired_tests.reference_reject_fdr.sum()) if n_pair else np.nan,
+                matched_metric_fdr_percent=100*paired_tests.reject_fdr.sum()/n_pair if n_pair else np.nan,
+                matched_reference_fdr_percent=100*paired_tests.reference_reject_fdr.sum()/n_pair if n_pair else np.nan))
+    return pd.DataFrame(rows), pd.DataFrame(details)
+
+
 def render_summary_plots(root,args,default_lut=None):
     root=Path(root).resolve(strict=True)
     data,effects,tests,manifest=read_summary(root)
@@ -291,6 +357,11 @@ def render_summary_plots(root,args,default_lut=None):
             p=p.rename(columns=compact_metric_label)
             _heatmap(pdf,p,anatomy,title,'Hedges g (first minus second)',limit=limit,annotate=True)
     pd.DataFrame(effect_rows).to_csv(heatmaps/'cross_metric_hedges_g.csv',index=False)
+    comparison, detail = cross_metric_comparison(data, tests, panels, metrics)
+    comparison.insert(0, 'fdr_q', manifest.get('fdr_q') if manifest.get('test') else None)
+    comparison.to_csv(heatmaps/'cross_metric_comparison.csv', index=False)
+    detail.to_csv(heatmaps/'cross_metric_comparison_by_cluster.csv', index=False)
+    print(f'    Saved cross-metric effect size and FDR comparison: {heatmaps / "cross_metric_comparison.csv"}')
     jobs=[]
     if not args.heatmap_only:
         for metric in metrics:

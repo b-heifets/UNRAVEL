@@ -16,6 +16,7 @@ Outputs:
     - cluster_region_mean_intensity_summary/cluster_<cluster_id>_region_<region_id>.pdf
     - Summary CSV with t-test, Tukey, or Dunnett results
     - Wide group summary (N, mean, SD, SEM, differences, Hedges g)
+    - With -q, additional BH-FDR CSVs and plots in fdr_q<q>/ (standard outputs retained)
     - Optional group-mean heatmap (PDF), centered within each cluster or cluster-region pair
     - Optional cluster_anatomy.csv, full-name anatomical subtitle, and anatomy annotations
 
@@ -172,7 +173,7 @@ def parse_args():
     )
 
     opts.add_argument('-q', '--q', type=float, default=None, action=SM,
-                      help='Optional BH-FDR across all tested cluster/region comparisons; default no cluster-level FDR.')
+                      help='Optional BH-FDR across all input cluster/region comparisons before -c/-r display filters; writes additional results. Default: off.')
 
     opts.add_argument('-mn', '--measure-name', action=SM, default=None,
                       help='Short measurement tag (z, intensity, raw). Default: read from cmi manifest or input folder; otherwise "intensity".')
@@ -666,7 +667,7 @@ def prepare_plot_df(df, order, labels):
     return df
 
 
-def add_significance_bars(ax, significant_comparisons, groups, y_min, y_max):
+def add_significance_bars(ax, significant_comparisons, groups, y_min, y_max, p_column="p-adj"):
     """Add significance bars to the plot."""
     data_range = y_max - y_min
 
@@ -695,7 +696,7 @@ def add_significance_bars(ax, significant_comparisons, groups, y_min, y_max):
         ax.text(
             (x1 + x2) * 0.5,
             y_pos + 0.8 * height_diff,
-            significance_label(row["p-adj"]),
+            (significance_label(row[p_column]) if row[p_column] < .05 else f"p={row[p_column]:.3g}"),
             horizontalalignment="center",
             size=12,
             color="black",
@@ -856,6 +857,7 @@ def plot_data(
     measure_name="intensity",
     fdr_results=None,
     precomputed_test_df=None,
+    output_dir=None,
 ):
     """Plot one ROI, reusing precomputed tests when supplied."""
     df = get_pair_df(all_df, cluster_id, region_id)
@@ -886,7 +888,8 @@ def plot_data(
     y_max = df["mean_intensity"].max()
     y_min = df["mean_intensity"].min()
 
-    significant_comparisons = test_df[test_df["reject"] == True]
+    p_column = "p-fdr" if fdr_results is not None else ("p-value" if test_type == "ttest" and "p-value" in test_df else "p-adj")
+    significant_comparisons = test_df.loc[test_df["reject"].eq(True) & np.isfinite(test_df[p_column])]
     groups = np.array(order)
 
     y_pos, height_diff = add_significance_bars(
@@ -895,6 +898,7 @@ def plot_data(
         groups,
         y_min,
         y_max,
+        p_column=p_column,
     )
 
     # Use modest data-space padding; large fixed margins leave unused space.
@@ -902,6 +906,8 @@ def plot_data(
                 max(y_max + 1.3 * height_diff, y_pos - .85 * height_diff))
 
     output_folder = Path(f"cluster_region_mean_{measure_name}_summary" if region_id is not None else f"cluster_mean_{measure_name}_summary")
+    if output_dir is not None:
+        output_folder = Path(output_dir)
     output_folder.mkdir(parents=True, exist_ok=True)
 
     region_name, region_abbr = get_region_info(region_id, region_lut) if region_id is not None else (None, None)
@@ -925,9 +931,14 @@ def plot_data(
         ax.set_title(wrapped_title, fontweight='bold')
         fig.tight_layout()
 
+    method = ('BH-FDR screening (q=' + str(test_df['fdr_q'].iloc[0]) + ')' if fdr_results is not None and not test_df.empty else
+              {'tukey': 'Tukey-adjusted p-values', 'dunnett': 'Dunnett-adjusted p-values', 'ttest': 'Unadjusted t-test p-values'}[test_type])
+    fig.text(.98, -.028, method, ha='right', va='top', fontsize=8, color='#555555')
     file_prefix = "_" if not significant_comparisons.empty else ""
+    other_prefix = "" if file_prefix else "_"
     plt.savefig(output_folder / f"{file_prefix}{file_stem}.pdf",
                 bbox_inches='tight', pad_inches=.085)
+    (output_folder / f"{other_prefix}{file_stem}.pdf").unlink(missing_ok=True)
     plt.close()
 
     test_df["cluster_ID"] = cluster_id
@@ -945,7 +956,7 @@ def plot_data(
 def _render_precomputed_plot(job):
     """Render one PDF in its own process; no Matplotlib artists cross workers."""
     (roi_df, stats_df, cluster_id, region_id, order, labels, test_type,
-     alternate, ylabel, region_lut, symbol_alpha, measure, anatomy, use_fdr) = job
+     alternate, ylabel, region_lut, symbol_alpha, measure, anatomy, use_fdr, output_dir) = job
     plot_data(
         roi_df, cluster_id, region_id=region_id, order=order, labels=labels,
         test_type=test_type, alt=alternate, ylabel=ylabel,
@@ -953,6 +964,7 @@ def _render_precomputed_plot(job):
         measure_name=measure, anatomy=anatomy,
         precomputed_test_df=stats_df,
         fdr_results=stats_df if use_fdr else None,
+        output_dir=output_dir,
     )
     return cluster_id, region_id
 
@@ -988,6 +1000,9 @@ def main():
     if args.symbol_alpha < 0 or args.symbol_alpha > 1:
         raise ValueError("--symbol_alpha must be between 0 and 1.")
 
+    if args.q is not None and not 0 < args.q < 1:
+        raise ValueError("--q must be strictly between 0 and 1.")
+
     if args.jobs < 1:
         raise ValueError('--jobs must be at least 1.')
 
@@ -1001,6 +1016,8 @@ def main():
     has_regions = "region_ID" in all_df.columns
     all_df = all_df[all_df["group"].isin(args.order)].copy()
 
+    family_df = all_df.copy() if args.q is not None else None
+
     if args.cluster_ids:
         all_df = all_df[all_df["cluster_ID"].isin(args.cluster_ids)]
 
@@ -1010,7 +1027,7 @@ def main():
     if all_df.empty:
         raise ValueError("No data left after filtering by cluster_ID and/or region_ID.")
 
-    if not np.isfinite(all_df["mean_intensity"]).all():
+    if not np.isfinite((family_df if family_df is not None else all_df)["mean_intensity"]).all():
         raise ValueError("Non-finite mean intensities in selected data; check cmi outputs.")
 
     region_lut = load_region_lut(args.lut or DEFAULT_REGION_LUT) if has_regions else None
@@ -1034,7 +1051,7 @@ def main():
     id_cols = ['cluster_ID'] + (['region_ID'] if has_regions else [])
     roi_jobs = []
     stats_tables = []
-    for key, roi_df in all_df.groupby(id_cols, sort=True):
+    for key, roi_df in (family_df if family_df is not None else all_df).groupby(id_cols, sort=True):
         keys = key if isinstance(key, tuple) else (key,)
         cluster_id = int(keys[0])
         region_id = int(keys[1]) if has_regions else None
@@ -1048,13 +1065,18 @@ def main():
             labels=args.labels, test_type=test_type, alt=args.alternate,
             region_lut=region_lut,
         )
-        roi_jobs.append((cluster_id, region_id, roi_df))
+        if ((not args.cluster_ids or cluster_id in args.cluster_ids) and
+                (not has_regions or not args.region_ids or region_id in args.region_ids)):
+            roi_jobs.append((cluster_id, region_id, roi_df))
         stats_tables.append(test_df)
 
     test_df_all = pd.concat(stats_tables, ignore_index=True)
 
     if args.q is not None:
+        # Apply to all available ROI/comparison rows, not just display IDs.
         test_df_all = apply_fdr_to_tests(test_df_all, args.q)
+        if not {'p-fdr', 'reject_fdr', 'significance_fdr', 'fdr_q'} <= set(test_df_all):
+            raise ValueError('Shared FDR helper did not return expected columns.')
 
     optional_region_cols = [col for col in ["region", "abbr"] if col in test_df_all.columns]
     stats_cols = [
@@ -1083,11 +1105,36 @@ def main():
     output_folder.mkdir(parents=True, exist_ok=True)
 
     output_prefix = f"cluster_region_mean_{measure}_summary" if has_regions else f"cluster_mean_{measure}_summary"
+    fdr_folder = None
+    if args.q is not None:
+        fdr_folder = output_folder / f'fdr_q{args.q}'
+        fdr_folder.mkdir(exist_ok=True)
+        # Preserve the complete family for audit, even on a filtered plotting run.
+        family_output = test_df_all.copy()
+        if anatomy is not None:
+            family_output = family_output.merge(anatomy, on='cluster_ID', how='left', validate='many_to_one')
+        family_output.to_csv(fdr_folder / f'{output_prefix}_{test_type}_all_tests.csv', index=False)
+        (fdr_folder / 'fdr_manifest.json').write_text(json.dumps(dict(
+            q=args.q, test=test_type, groups=args.order,
+            family='all available input ROI x pairwise tests before -c/-r filters',
+            n_tests=int(np.isfinite(test_df_all['p-fdr']).sum()),
+            n_rows=len(test_df_all), display_clusters=args.cluster_ids,
+            display_regions=args.region_ids,
+            warning='Same-data cluster selection is not accounted for by BH-FDR.'), indent=2)+'\n')
+        if args.cluster_ids:
+            test_df_all = test_df_all[test_df_all.cluster_ID.isin(args.cluster_ids)]
+        if has_regions and args.region_ids:
+            test_df_all = test_df_all[test_df_all.region_ID.isin(args.region_ids)]
     if anatomy is not None:
         anatomy.to_csv(output_folder / 'cluster_anatomy.csv', index=False)
         test_df_all = test_df_all.merge(anatomy, on='cluster_ID', validate='many_to_one')
+    if fdr_folder is not None:
+        test_df_all.to_csv(fdr_folder / f'{output_prefix}_{test_type}.csv', index=False)
+        print(f'BH-FDR results (including original p-values) saved to ./{fdr_folder}')
+        print('[yellow]BH-FDR is across all supplied ROI comparisons, not a correction for same-data cluster selection.[/yellow]')
+    standard_tests = test_df_all.drop(columns=['p-fdr', 'reject_fdr', 'significance_fdr', 'fdr_q'], errors='ignore')
     output_csv = output_folder / f"{output_prefix}_{test_type}.csv"
-    test_df_all.to_csv(output_csv, index=False)
+    standard_tests.to_csv(output_csv, index=False)
 
     print(f"\n{test_df_all}\n")
     print(f"Summary CSV saved to ./{output_csv}")
@@ -1104,7 +1151,7 @@ def main():
 
     if test_type == "dunnett":
         write_dunnett_wide_csv(
-            test_df_all,
+            standard_tests,
             output_folder,
             output_prefix,
             args.order,
@@ -1125,13 +1172,14 @@ def main():
         plot_jobs = []
         for cluster_id, region_id, roi_df in roi_jobs:
             key = (cluster_id, region_id) if has_regions else (cluster_id,)
-            plot_jobs.append((
-                roi_df, tests_by_pair[key], cluster_id, region_id,
-                args.order, args.labels, test_type, args.alternate,
-                args.ylabel, region_lut if has_regions else None,
-                args.symbol_alpha, measure, anatomy_by_id.get(cluster_id),
-                args.q is not None,
-            ))
+            for use_fdr, folder in [(False, output_folder)] + ([(True, fdr_folder)] if fdr_folder is not None else []):
+                plot_jobs.append((
+                    roi_df, tests_by_pair[key], cluster_id, region_id,
+                    args.order, args.labels, test_type, args.alternate,
+                    args.ylabel, region_lut if has_regions else None,
+                    args.symbol_alpha, measure, anatomy_by_id.get(cluster_id),
+                    use_fdr, folder,
+                ))
 
         if args.jobs == 1 or len(plot_jobs) == 1:
             for job in plot_jobs:
