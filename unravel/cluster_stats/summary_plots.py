@@ -312,10 +312,12 @@ def render_summary_plots(root,args,default_lut=None):
         heatmap_centering='unweighted mean of available group means; original units',
         effects='Hedges g, first minus second; pooled effects descriptive, no pooled p-values',
         generated_individual_pdfs=[str(job[6].relative_to(dest)) for job in jobs],warning='Exploratory same-animal ROI tests; plot selection does not refit or recorrect tests.'),indent=2)+'\n')
+
+    n_heatmaps = len(list(heatmaps.glob('*.pdf')))
     if args.heatmap_only:
-        print(f"    Saved {len(heatmaps)} heatmap PDFs to {dest / 'heatmaps'}")
+        print(f"    Saved heatmaps to {heatmaps}")
+        print(f"    {n_heatmaps} heatmap PDFs available.")
         print("    Individual cluster plots skipped (--heatmap-only).")
     else:
-        print(f"    Saved {len(jobs)} individual cluster PDFs and "
-            f"{len(heatmaps)} heatmap PDFs to {dest}")
-
+        print(f"    Saved {len(jobs)} individual cluster PDFs to {dest}")
+        print(f"    {n_heatmaps} heatmap PDFs available in {heatmaps}")
