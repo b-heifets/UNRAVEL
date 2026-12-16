@@ -464,6 +464,12 @@ def main():
                 "common": True,
                 "alias": "zcb"
             },
+            "cstats_qualitative_examples": {
+                "module": "unravel.cluster_stats.qualitative_examples",
+                "description": "Export full-resolution native-space cluster crops for qualitative inspection.",
+                "common": False,
+                "alias": "cqe"
+            },
         },
         "Region-wise stats": {
             "rstats": {

@@ -31,6 +31,7 @@ unravel.cluster_stats package
    effect_sizes/toc
    z_artifact_check
    z_artifact_check_batch
+   qualitative_examples
 
 .. automodule:: unravel.cluster_stats
    :members:
