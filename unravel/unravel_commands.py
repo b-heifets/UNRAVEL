@@ -470,6 +470,12 @@ def main():
                 "common": False,
                 "alias": "cqe"
             },
+            "cstats_filter_clusters": {
+                "module": "unravel.cluster_stats.filter_clusters",
+                "description": "Filter clusters in a NIfTI image by keeping or dropping specified cluster IDs.",
+                "common": False,
+                "alias": "filter_clusters"
+            },
         },
         "Region-wise stats": {
             "rstats": {

@@ -32,6 +32,7 @@ unravel.cluster_stats package
    z_artifact_check
    z_artifact_check_batch
    qualitative_examples
+   filter_clusters
 
 .. automodule:: unravel.cluster_stats
    :members:
